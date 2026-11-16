@@ -114,6 +114,10 @@ python tests/make_fixtures.py                 # 합성 픽스처 다시 만들�
 python tests/contract_test.py --url http://localhost:8765   # 실행 중인 서버의 응답을 openapi.yaml로 검증
 ```
 
+## 개발
+
+`dev`에서 `feature/<이름>` 브랜치를 만들어 작업하고 PR로 `dev`에 병합해요. `dev`가 바뀌면 CI가 테스트 후 `release`로 자동 병합해요. 자세한 건 [`CONTRIBUTING.md`](CONTRIBUTING.md)에 있어요.
+
 ## 알려진 한계
 
 - 프롬프트가 한국어라 결정·요약이 한국어로 저장돼요. 질문은 한국어·영어 모두 되지만(bge-m3), 다른 언어로 저장하려면 프롬프트를 바꿔야 해요.
