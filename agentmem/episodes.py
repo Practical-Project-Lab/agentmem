@@ -1,0 +1,358 @@
+"""Episode builder: raw agent transcript -> episodes in the shape of the API's `Episode` (api/openapi.yaml).
+
+episode = one real user request -> everything the agent did until the next real user request.
+Deterministic fields (no LLM): project path, timestamps, turns, L2 code, L3 tool calls, modification history, AST,
+final agent reply, agent kind / model, compactions.
+LLM fields (Haiku, one call per batch): L1 summary, category (fixed list).
+
+transcript formats (auto-detected):
+  claude-code : ~/.claude/projects/<dir>/<session>.jsonl  (also SWE-chat transcripts)
+  omp         : ~/.omp/agent/sessions/**.jsonl            (entries: session / message / compaction / model_change)
+
+usage: .venv/bin/python episodes.py RAW.jsonl [--repo owner/name] [--llm] [--with-session] > episodes.json
+  default output : [Episode, ...]
+  --with-session : {"session": Session, "episodes": [Episode, ...]}  (compactions, model changes; see Session in openapi)
+"""
+import json, os, re, sys, argparse, collections
+
+CATEGORIES = {  # fixed list shared by query classification and episode classification
+    'feature': '기능 구현', 'bugfix': '버그 수정', 'refactor': '리팩터링', 'test': '테스트',
+    'config': '설정·환경', 'docs': '문서', 'research': '조사·분석', 'review': '리뷰·PR', 'ops': '배포·운영'}
+EDIT_TOOLS = {'Edit', 'MultiEdit', 'Write', 'NotebookEdit'}
+OMP_EDIT_TOOLS = {'edit', 'multiedit', 'write', 'apply_patch'}
+SHELL_TOOLS = {'Bash', 'bash', 'shell'}
+CHECK_CMD = re.compile(r'\b(dotnet (build|test|run)|pytest|npm (run )?(test|build|lint)|pnpm (test|build)|yarn (test|build)|tsc\b|cargo (build|test)|go (build|test)|make\b|ruff|mypy|eslint)')
+L3_CAP = 2000            # per string value inside a tool input / per tool result
+REPLY_TAIL = 4000        # final_reply keeps the END of a long reply (the conclusion)
+# user-role records that are harness messages, not something the user typed (same list as handoff sources/claude_code.py)
+SYNTHETIC_PREFIXES = (
+    '<command-', '<local-command', '<task-notification>', '<system-reminder>', 'Caveat:',
+    'This session is being continued from a previous conversation',   # compaction resume summary
+    '[Request interrupted')
+
+LANG = {'.cs': 'c_sharp', '.py': 'python', '.ts': 'typescript', '.tsx': 'tsx', '.js': 'typescript', '.jsx': 'tsx'}
+DECL = {  # node types treated as named scopes for symbol paths
+    'c_sharp': ('namespace_declaration', 'file_scoped_namespace_declaration', 'class_declaration', 'struct_declaration', 'record_declaration',
+                'interface_declaration', 'enum_declaration', 'method_declaration', 'constructor_declaration', 'property_declaration',
+                'local_function_statement'),
+    'python': ('class_definition', 'function_definition'),
+    'typescript': ('class_declaration', 'interface_declaration', 'function_declaration', 'method_definition', 'lexical_declaration', 'enum_declaration'),
+    'tsx': ('class_declaration', 'interface_declaration', 'function_declaration', 'method_definition', 'lexical_declaration', 'enum_declaration')}
+
+_PARSERS = {}
+def parser(lang):
+    if lang in _PARSERS: return _PARSERS[lang]
+    try:
+        from tree_sitter import Language, Parser
+        if lang == 'c_sharp': import tree_sitter_c_sharp as m; L = Language(m.language())
+        elif lang == 'python': import tree_sitter_python as m; L = Language(m.language())
+        else:
+            import tree_sitter_typescript as m; L = Language(m.language_tsx() if lang == 'tsx' else m.language_typescript())
+        _PARSERS[lang] = Parser(L)
+    except Exception:
+        _PARSERS[lang] = None
+    return _PARSERS[lang]
+
+def _name(node):
+    n = node.child_by_field_name('name')
+    if n is None and node.type == 'lexical_declaration':
+        d = next((c for c in node.named_children if c.type == 'variable_declarator'), None)
+        n = d.child_by_field_name('name') if d else None
+    return n.text.decode('utf-8', 'replace') if n is not None else None
+
+def ast_location(path, new_text, start_line, end_line, change):
+    """symbol path of the smallest declaration scopes enclosing [start_line, end_line] (1-based) in new_text."""
+    lang = LANG.get(os.path.splitext(path or '')[1].lower())
+    p = parser(lang) if lang else None
+    if not p or new_text is None: return {'file': path, 'language': lang, 'parsed': False, 'line_range': [start_line, end_line], 'change': change}
+    tree = p.parse(new_text.encode('utf-8'))
+    node = tree.root_node.named_descendant_for_point_range((max(start_line - 1, 0), 0), (max(end_line - 1, 0), 10_000))
+    leaf_type = node.type if node else None
+    path_nodes = []
+    while node is not None:
+        if node.type in DECL[lang]: path_nodes.append(node)
+        node = node.parent
+    path_nodes.reverse()
+    label = lambda n: f'{n.type.replace("_declaration", "").replace("_definition", "")}:{_name(n) or "?"}'
+    # range wider than any single declaration (e.g. a whole-file Write): list the declarations it touches instead
+    touches = []
+    if not path_nodes or path_nodes[-1].type.startswith(('namespace', 'file_scoped')):
+        def walk(n, depth=0):
+            for ch in n.named_children:
+                if ch.end_point[0] + 1 < start_line or ch.start_point[0] + 1 > end_line: continue
+                if ch.type in DECL[lang] and not ch.type.startswith(('namespace', 'file_scoped')): touches.append(label(ch))
+                elif depth < 3: walk(ch, depth + 1)
+        walk(tree.root_node)
+    return {'file': path, 'language': lang, 'parsed': True,
+            'symbol_path': [label(n) for n in path_nodes], 'touches': touches[:12],
+            'node_type': leaf_type, 'line_range': [start_line, end_line], 'change': change,
+            'has_syntax_error': tree.root_node.has_error}
+
+def unified(patch):
+    out = []
+    for h in patch or []:
+        out.append(f"@@ -{h['oldStart']},{h['oldLines']} +{h['newStart']},{h['newLines']} @@")
+        out += h.get('lines', [])
+    return '\n'.join(out)
+
+def cap(x, n=L3_CAP):
+    """text cap for tool RESULTS: (text, truncated)."""
+    s = x if isinstance(x, str) else json.dumps(x, ensure_ascii=False)
+    return (s[:n], len(s) > n)
+
+def cap_input(x, n=L3_CAP, path=''):
+    """tool INPUT cap that keeps the object: only string values longer than n are cut (issue #2/#3).
+    -> (capped copy, [dotted paths of the cut fields])"""
+    if isinstance(x, str):
+        return (x[:n], [path or '$']) if len(x) > n else (x, [])
+    if isinstance(x, dict):
+        out, cut = {}, []
+        for k, v in x.items():
+            out[k], c = cap_input(v, n, f'{path}.{k}' if path else str(k)); cut += c
+        return out, cut
+    if isinstance(x, list):
+        out, cut = [], []
+        for i, v in enumerate(x):
+            y, c = cap_input(v, n, f'{path}[{i}]'); out.append(y); cut += c
+        return out, cut
+    return x, []
+
+def _text_blocks(c):
+    if isinstance(c, str): return c
+    return '\n'.join(b.get('text', '') for b in c or [] if isinstance(b, dict) and b.get('type') == 'text')
+
+def is_real_prompt(d):
+    """text of a user record that opens an episode, or None (tool results, meta, harness messages, sidechains)."""
+    if d.get('type') != 'user' or d.get('isMeta') or d.get('isSidechain') or d.get('isCompactSummary'): return None
+    t = _text_blocks((d.get('message') or {}).get('content')).strip()
+    if not t or t.startswith(SYNTHETIC_PREFIXES): return None
+    t = re.sub(r'<system-reminder>[\s\S]*?</system-reminder>', '', t).strip()
+    if not t or t.startswith(SYNTHETIC_PREFIXES): return None
+    return t
+
+def detect_format(raw_path):
+    with open(raw_path, encoding='utf-8', errors='replace') as fh:
+        for i, line in enumerate(fh):
+            if i > 50: break
+            try: d = json.loads(line)
+            except Exception: continue
+            if d.get('type') in ('session', 'model_change', 'compaction') or (d.get('type') == 'message' and isinstance(d.get('message'), dict) and 'role' in d['message']):
+                return 'omp'
+            if d.get('type') in ('user', 'assistant', 'summary', 'system', 'file-history-snapshot'): return 'claude-code'
+    return 'claude-code'
+
+def _new_episode(sid, n, prompt, ts, seq, model, steering=False):
+    return {'episode_id': f'{sid}#{n}', 'session_id': sid, 'prompt': prompt, 'steering': steering,
+            'cwd': collections.Counter(), 'ts': [ts, ts], 'seq': [seq, seq], 'user_msgs': 1, 'assistant_ids': set(),
+            'interrupts': 0, 'final_text': '', 'L3': [], 'L2': [], 'mods': [], 'ast': [],
+            'models': collections.Counter(), 'model_at_start': model, 'compactions': []}
+
+def _l3(useq, ts, name, inp, res, is_err):
+    ri, rt = cap(res); ii, cut = cap_input(inp)
+    return {'seq': useq, 'ts': ts, 'tool': name, 'is_mcp': name.startswith('mcp__'),
+            'input': ii, 'input_truncated': bool(cut), **({'input_truncated_fields': cut} if cut else {}),
+            'result': {'is_error': is_err, 'content': ri, 'truncated': rt}}
+
+def _check(cur, useq, ts, cmd, out, is_err):
+    if not CHECK_CMD.search(cmd or ''): return
+    failed = is_err or bool(re.search(r'\b(error|failed|FAIL)\b', (out or '')[-3000:]))
+    cur['mods'].append({'seq': useq, 'ts': ts, 'kind': 'check', 'command': cmd[:200], 'outcome': 'failed' if failed else 'passed'})
+
+def build_claude_code(lines, sid):
+    eps, cur, pending, model, compactions, model_changes = [], None, {}, None, [], []
+    for seq, d in enumerate(lines):
+        t = d.get('type')
+        if t == 'system' and d.get('subtype') == 'compact_boundary':
+            compactions.append(d.get('timestamp'))
+            if cur: cur['compactions'].append(d.get('timestamp'))
+            continue
+        if t not in ('user', 'assistant') or d.get('isSidechain'): continue
+        msg = d.get('message') or {}
+        if t == 'assistant':
+            m = msg.get('model')
+            if m and not m.startswith('<') and m != model:
+                model = m; model_changes.append({'ts': d.get('timestamp'), 'model': m})
+        prompt = is_real_prompt(d)
+        if prompt is not None:
+            cur = _new_episode(sid, len(eps) + 1, prompt, d.get('timestamp'), seq, model); eps.append(cur)
+        if cur is None: continue
+        if d.get('cwd'): cur['cwd'][d['cwd']] += 1
+        if d.get('timestamp'): cur['ts'][1] = d['timestamp']
+        cur['seq'][1] = seq
+        c = msg.get('content')
+        if t == 'assistant':
+            if d.get('isMeta'): continue
+            cur['assistant_ids'].add(msg.get('id') or d.get('uuid'))
+            if model: cur['models'][model] += 1
+            for b in c if isinstance(c, list) else []:
+                if b.get('type') == 'text' and b.get('text', '').strip(): cur['final_text'] = b['text']
+                if b.get('type') == 'tool_use':
+                    pending[b['id']] = (b['name'], b.get('input', {}), d.get('timestamp'), seq)
+            continue
+        if isinstance(c, str):
+            if c.startswith('[Request interrupted'): cur['interrupts'] += 1
+            continue
+        if not isinstance(c, list): continue
+        for b in c:
+            if not isinstance(b, dict): continue
+            if b.get('type') == 'text' and b.get('text', '').startswith('[Request interrupted'): cur['interrupts'] += 1
+            if b.get('type') != 'tool_result': continue
+            name, inp, ts, useq = pending.pop(b.get('tool_use_id'), ('?', {}, d.get('timestamp'), seq))
+            res = b.get('content'); res = res if isinstance(res, str) else '\n'.join(x.get('text', '') for x in res or [] if isinstance(x, dict))
+            is_err = bool(b.get('is_error'))
+            cur['L3'].append(_l3(useq, ts, name, inp, res, is_err))
+            u = d.get('toolUseResult') if isinstance(d.get('toolUseResult'), dict) else {}
+            if name in EDIT_TOOLS:
+                fp = u.get('filePath') or inp.get('file_path') or inp.get('notebook_path')
+                k = sum(1 for m in cur['mods'] if m.get('file') == fp) + 1
+                kind = 'plan_edit' if '/.claude/plans/' in (fp or '') else ('edit' if name != 'Write' else 'write')
+                rec = {'seq': useq, 'ts': ts, 'kind': kind, 'file': fp, 'attempt': k,
+                       'outcome': 'error' if is_err else ('user_modified' if u.get('userModified') else 'applied')}
+                if is_err: rec['error'] = cap(res)[0][:300]
+                cur['mods'].append(rec)
+                if not is_err and u.get('structuredPatch') is not None:
+                    patch = u['structuredPatch']; orig = u.get('originalFile')
+                    if name == 'Write': new = u.get('content') or inp.get('content')
+                    elif orig is not None and u.get('oldString') is not None:
+                        new = orig.replace(u['oldString'], u.get('newString', ''), -1 if u.get('replaceAll') else 1)
+                    else: new = None
+                    cur['L2'].append({'file': fp, 'language': LANG.get(os.path.splitext(fp or '')[1].lower()), 'op': 'write' if name == 'Write' else 'edit',
+                                      'diff': unified(patch) if patch else None,
+                                      'snippet': (u.get('newString') if name != 'Write' else (new or '')[:1500])})
+                    if patch:
+                        for h in patch:
+                            cur['ast'].append(ast_location(fp, new, h['newStart'], h['newStart'] + max(h['newLines'], 1) - 1,
+                                                           'added' if (name == 'Write' and orig is None) else 'modified'))
+                    elif new is not None:   # Write of a new file: whole file
+                        cur['ast'].append(ast_location(fp, new, 1, new.count('\n') + 1, 'added'))
+            elif name in SHELL_TOOLS:
+                out = ((u.get('stdout') or '') + (u.get('stderr') or '')) if u else cap(res)[0]
+                _check(cur, useq, ts, str(inp.get('command', '')), out, is_err)
+    return eps, {'compactions': compactions, 'model_changes': model_changes}
+
+def build_omp(lines, sid):
+    """omp session JSONL. Format follows handoff sources/omp.py: toolCall / toolResult linked by id;
+    compaction and model_change are separate entries; a user message with `steering` is input injected mid-task."""
+    eps, cur, pending, model, compactions, model_changes = [], None, {}, None, [], []
+    for seq, d in enumerate(lines):
+        kind, ts = d.get('type'), d.get('timestamp')
+        if kind == 'session': sid = d.get('id', sid); continue
+        if kind == 'compaction':
+            compactions.append(ts)
+            if cur: cur['compactions'].append(ts)
+            continue
+        if kind == 'model_change':
+            model = d.get('model'); model_changes.append({'ts': ts, 'model': model}); continue
+        msg = d.get('message')
+        if kind != 'message' or not isinstance(msg, dict): continue
+        role = msg.get('role')
+        if role == 'user':
+            text = _text_blocks(msg.get('content')).strip()
+            if not text or text.startswith(SYNTHETIC_PREFIXES): continue
+            cur = _new_episode(sid, len(eps) + 1, text, ts, seq, model, steering=bool(msg.get('steering'))); eps.append(cur)
+            if d.get('cwd'): cur['cwd'][d['cwd']] += 1
+            continue
+        if cur is None: continue
+        if ts: cur['ts'][1] = ts
+        cur['seq'][1] = seq
+        if role == 'assistant':
+            cur['assistant_ids'].add(d.get('id') or seq)
+            if model: cur['models'][model] += 1
+            text = _text_blocks(msg.get('content'))
+            if text.strip(): cur['final_text'] = text
+            for b in msg.get('content') or []:
+                if isinstance(b, dict) and b.get('type') == 'toolCall':
+                    pending[b.get('id', '')] = (b.get('name', ''), b.get('arguments') or {}, ts, seq)
+        elif role == 'toolResult':
+            name, inp, cts, useq = pending.pop(msg.get('toolCallId', ''), ('?', {}, ts, seq))
+            res = _text_blocks(msg.get('content')); is_err = bool(msg.get('isError'))
+            cur['L3'].append(_l3(useq, cts, name, inp, res, is_err))
+            if name.lower() in OMP_EDIT_TOOLS:
+                fp = inp.get('path') or inp.get('file_path') or inp.get('filePath')
+                k = sum(1 for m in cur['mods'] if m.get('file') == fp) + 1
+                cur['mods'].append({'seq': useq, 'ts': cts, 'kind': 'write' if name.lower() == 'write' else 'edit', 'file': fp, 'attempt': k,
+                                    'outcome': 'error' if is_err else 'applied', **({'error': res[:300]} if is_err else {})})
+            elif name in SHELL_TOOLS:
+                _check(cur, useq, cts, str(inp.get('command', '')), res, is_err)
+    return eps, {'compactions': compactions, 'model_changes': model_changes, 'session_id': sid}
+
+def to_episode(e, agent, repo, transcript_path):
+    """internal record -> api Episode (all detail levels; the API layer drops levels that were not requested)."""
+    reply = e['final_text'] or ''
+    model = e['models'].most_common(1)[0][0] if e['models'] else e['model_at_start']
+    return {
+        'episode_id': e['episode_id'], 'session_id': e['session_id'],
+        'project': {'path': e['cwd'].most_common(1)[0][0] if e['cwd'] else None, 'repo_id': repo},
+        'time': {'start': e['ts'][0], 'end': e['ts'][1]},
+        'turns': {'user': e['user_msgs'], 'assistant': len(e['assistant_ids']), 'tool_calls': len(e['L3']),
+                  'interrupts': e['interrupts'], 'msg_seq_range': e['seq']},
+        'category': None,
+        'messages': {
+            'L1': {'request': e['prompt'], 'request_truncated': False,
+                   'final_reply': reply[-REPLY_TAIL:], 'final_reply_truncated': len(reply) > REPLY_TAIL,
+                   'steering': e['steering'], 'summary': None, 'decisions': []},
+            'L2': e['L2'],
+            'L3': {'total': len(e['L3']), 'offset': 0, 'items': e['L3']}},
+        'modifications': e['mods'], 'ast': e['ast'],
+        'source': {'agent': agent, 'model': model, 'transcript_path': transcript_path, 'compactions': e['compactions']}}
+
+def build(raw_path, repo=None, with_session=False):
+    lines = []
+    for l in open(raw_path, encoding='utf-8', errors='replace'):
+        if not l.strip(): continue
+        try: lines.append(json.loads(l))
+        except Exception: continue
+    agent = detect_format(raw_path)
+    sid = next((d.get('sessionId') for d in lines if d.get('sessionId')), os.path.splitext(os.path.basename(raw_path))[0])
+    if agent == 'omp':
+        sid = os.path.splitext(os.path.basename(raw_path))[0].split('_', 1)[-1]
+        eps, meta = build_omp(lines, sid); sid = meta.pop('session_id')
+    else:
+        eps, meta = build_claude_code(lines, sid)
+    out = [to_episode(e, agent, repo, raw_path) for e in eps]
+    if not with_session: return out
+    ts = [d.get('timestamp') for d in lines if d.get('timestamp')]
+    session = {'session_id': sid, 'agent': agent, 'repo_id': repo, 'transcript_path': raw_path,
+               'time': {'start': min(ts) if ts else None, 'end': max(ts) if ts else None}, 'episodes': len(out), **meta}
+    return {'session': session, 'episodes': out}
+
+L1PROMPT = """각 에피소드(사용자 요청 1개와 에이전트 작업)를 요약하고 카테고리를 하나 고르라. JSON만 출력.
+카테고리(코드만): {cats}
+summary: 한국어 2~3문장. 무엇을 요청했고, 무엇을 바꿨고, 결과가 어땠는지. **각 요약에는 그 에피소드 블록(## ID 아래)의 내용만 쓴다.** 다른 에피소드에서 알게 된 결과(이후 사용자 피드백 등)를 섞지 마라. 원문에 없는 내용 금지.
+출력: {{"items":[{{"id":"..","category":"..","summary":".."}}]}}
+
+{items}
+"""
+
+def add_l1(eps, batch=12):
+    """L1 summary + category (LLM). Batched per `batch` episodes; a failed batch leaves its episodes unsummarized."""
+    from .llm import llm
+    for i in range(0, len(eps), batch):
+        part = eps[i:i + batch]; items = []
+        for e in part:
+            mods = e['modifications']
+            files = sorted({m['file'] for m in mods if m.get('file') and m['kind'] in ('edit', 'write')})
+            plans = sorted({m['file'] for m in mods if m.get('file') and m['kind'] == 'plan_edit'})
+            checks = [f"{m['command'][:60]}→{m['outcome']}" for m in mods if m['kind'] == 'check']
+            L1 = e['messages']['L1']
+            items.append(f"## {e['episode_id']}\n요청: {L1['request'][:1500]}\n수정한 코드 파일: {', '.join(os.path.basename(f) for f in files) or '없음'}\n"
+                         f"계획 문서만 수정(코드 아님): {', '.join(os.path.basename(f) for f in plans) or '없음'}\n"
+                         f"검사: {'; '.join(checks[-5:]) or '없음'}\n마지막 응답: {L1['final_reply'][-1200:]}")
+        try: res, _ = llm(L1PROMPT.format(cats=', '.join(CATEGORIES), items='\n\n'.join(items)), 'episode_l1')
+        except Exception as ex: print('L1 batch failed:', ex, file=sys.stderr); continue
+        by = {it.get('id'): it for it in res.get('items', [])}
+        for e in part:
+            r = by.get(e['episode_id'], {})
+            cat = r.get('category') if r.get('category') in CATEGORIES else None
+            e['category'] = {'code': cat, 'label': CATEGORIES.get(cat), 'source': 'llm'} if cat else None
+            e['messages']['L1']['summary'] = r.get('summary')
+    return eps
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser(); ap.add_argument('raw'); ap.add_argument('--repo'); ap.add_argument('--llm', action='store_true')
+    ap.add_argument('--with-session', action='store_true')
+    a = ap.parse_args()
+    out = build(a.raw, a.repo, with_session=a.with_session)
+    eps = out['episodes'] if a.with_session else out
+    if a.llm: add_l1(eps)
+    print(json.dumps(out, ensure_ascii=False, indent=1))

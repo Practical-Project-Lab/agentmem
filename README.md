@@ -1,0 +1,122 @@
+# agentmem
+
+코딩 에이전트 대화 기록(Claude Code, omp)에서 **결정**을 뽑아 쌓고, 나중에 다른 에이전트가 "X를 어떻게 하기로 했고 왜 그랬나"를 물으면 근거와 함께 답하는 도구예요.
+
+- 결정마다 원문 인용(verbatim quote)이 붙고, 인용이 대화에 실제로 없으면 버려요.
+- 결정이 나중에 바뀌면 대체 관계(`superseded_by`)로 이어서, 답할 때 "이전 결정 → 현재 결정" 이력을 함께 줘요.
+- 답은 검증을 거치고, 확신이 없으면 `모름`으로 닫아요. 질문의 일부에만 답하는 결정은 답이 아니라 `partial_candidates`로 따로 줘요.
+- 대화를 요청 단위 **에피소드**(요청 → 에이전트가 한 일)로도 쌓아서, 결정의 근거가 된 작업(수정한 파일, 도구 호출)까지 펼쳐 볼 수 있어요.
+
+연구 프로토타입([Practical-Project-Lab/rag_db](https://github.com/Practical-Project-Lab/rag_db))에서 SWE-chat 405개 세션으로 평가한 파이프라인을, 데이터셋에 묶인 부분(레포 목록, 프로젝트 설명, 경로)을 설정 파일로 빼서 정리한 배포판이에요. 평가 결과는 [`docs/EVAL.md`](docs/EVAL.md)에 있어요.
+
+## 라이프사이클
+
+```
+transcripts (Claude Code / omp JSONL)
+   │  agentmem update  (새로 생기거나 바뀐 transcript만, 몇 번을 다시 돌려도 안전)
+   ├─ 1 ingest    세션·메시지 저장, 프로젝트(scope) 지정 ─────────────── 규칙 기반 (LLM 없음)
+   ├─ 2 episodes  요청 단위 에피소드 + L1 요약·카테고리 ──────────────── LLM
+   ├─ 3 extract   새 메시지에서 결정 추출, 인용 확인, 전역 시간순 ──────── LLM
+   ├─ 4 compete   같은 질문에 다른 답을 주는 결정 묶기 → 대체 후보/충돌 ── LLM
+   ├─ 5 confirm   대체 후보를 한 쌍씩 판정 (+ 시간 순서) ──────────────── LLM
+   ├─ 6 dedup     거의 같은 결정을 한 묶음으로 (bge-m3 + reranker) ────── LLM
+   ├─ 7 why       이유·기각 대안을 원문 인용과 함께 보강 ───────────────── LLM
+   ├─ 8 files     결정 ↔ 파일 (그 에피소드에서 수정한 파일, 언급) ──────── LLM 없음
+   └─ 9 index     결정·에피소드 임베딩 캐시 ─────────────────────────── LLM 없음
+         │
+         ▼
+   agentmem serve  →  POST /v1/answer  (결정 답변: 하이브리드 검색 + 리랭커 → 답변기 → 인용 확인 → 검증기)
+                      POST /v1/search  (에피소드 검색: BM25 + bge-m3, RRF)
+                      GET  /v1/episodes/{id} …
+```
+
+단계별 설명은 [`docs/LIFECYCLE.md`](docs/LIFECYCLE.md), API는 [`docs/API.md`](docs/API.md)와 [`agentmem/openapi.yaml`](agentmem/openapi.yaml)에 있어요.
+
+## 설치
+
+Python 3.11 이상이 필요해요. 기본 기능은 표준 라이브러리만으로 돌아가요.
+
+```bash
+git clone <this repo> && cd agentmem
+python3.11 -m venv .venv && . .venv/bin/activate
+pip install -e .                 # 최소 설치: BM25 검색만
+pip install -e ".[dense]"        # 권장: bge-m3 + reranker (하이브리드 검색, 중복 병합). torch 포함
+pip install -e ".[ast]"          # 선택: 수정한 코드의 함수·클래스 위치 (tree-sitter)
+pip install -e ".[api]"          # 선택: Anthropic API 백엔드
+scripts/fetch_models.sh          # 선택: 모델 4.5GB를 ./models에 미리 받기 (없으면 첫 실행 때 Hugging Face에서 받아요)
+```
+
+LLM은 기본으로 **Claude Code CLI(`claude -p`)** 를 써요. 구독으로 돌아가고, 호출할 때마다 도구를 끄고(`--tools ""`), MCP를 막고, 대화 기록을 남기지 않아요(`--no-session-persistence`). transcript 안의 지시문을 에이전트가 실행해 버리는 일을 막기 위해서예요. API를 쓰려면 `[llm] backend = "api"`와 `ANTHROPIC_API_KEY`를 설정해요.
+
+## 빠른 시작
+
+```bash
+agentmem init                     # agentmem.toml 생성
+# agentmem.toml을 열어 [[sources]]와 [[projects]]를 채워요 (아래 예시)
+agentmem update --plan            # LLM 없이 규모만 확인
+agentmem update                   # 한 바퀴 실행 (확인 후 진행, --yes로 생략)
+agentmem status
+agentmem ask "저장소 DB는 무엇으로 하기로 했고 왜 바꿨어?" --scope todoapp
+agentmem serve                    # http://127.0.0.1:8765
+```
+
+`agentmem update`는 주기적으로(예: cron, 세션 종료 훅) 다시 돌리면 돼요. 바뀐 transcript의 새 메시지만 처리해요.
+
+### 설정 예시
+
+```toml
+[data]
+dir = "data"
+
+[[sources]]                                   # Claude Code: 작업 폴더마다 ~/.claude/projects 아래 폴더 하나
+path = "~/.claude/projects/-Users-me-work-todoapp"
+glob = "*.jsonl"
+
+[[sources]]                                   # omp
+path = "~/.omp/agent/sessions"
+
+[[projects]]                                  # 결정 scope. 세션의 작업 폴더로 정해요
+name = "todoapp"
+description = "할 일 관리 웹앱 (FastAPI + React)"
+match = ["~/work/todoapp"]                    # "/"로 시작하면 경로 접두어, 아니면 부분 문자열
+
+[scope]
+fallback = "cwd"                              # 어느 프로젝트에도 안 맞으면: 폴더 이름 | "llm"(설명 보고 투표) | "unknown"
+
+[llm]
+backend = "cli"
+model = "claude-haiku-5-5"
+budget_usd = 10.0                             # 한 번 실행에서 이 금액을 넘으면 멈춰요 (다음 실행이 이어서 해요)
+```
+
+전체 항목과 기본값은 `agentmem init`이 만드는 파일에 주석으로 있어요.
+
+## 비용과 시간 (참고)
+
+| 데이터 | 처리 | CLI 환산 비용 | 시간 |
+|---|---|---|---|
+| 합성 픽스처 3개 세션 | 전체 9단계 | 약 $0.01 | 약 2.5분 |
+| SWE-chat 405개 세션 (연구 프로토타입) | 결정 4,196개 추출·판정·보강 | 약 $15 (API) + CLI | 수 시간 |
+| 질문 1개 (`/v1/answer`) | 검색 + LLM 2~4번 | 약 $0.002 | 약 13초 (CLI) |
+
+## 데이터와 보안
+
+- 모든 데이터는 `[data] dir`(기본 `./data`)에만 저장돼요: `decisions.db`, `episodes.db`, `dense.pt`, `llm_calls.jsonl`, `query_log.jsonl`.
+- 메시지는 저장 전에 API 키·토큰·비밀번호·개인 키 패턴을 가려요(`transcripts.SECRET`). 완벽하지 않으니 데이터 폴더는 원본 transcript와 같은 수준으로 다뤄 주세요.
+- 서버는 기본으로 `127.0.0.1`에만 열려요. 에피소드에는 도구 입력·출력 원문이 들어 있어요.
+- LLM으로 보내는 건 transcript 내용이에요. 외부로 보내면 안 되는 대화가 있는 폴더는 `[[sources]]`에서 빼거나 `exclude`로 거르세요.
+
+## 테스트
+
+```bash
+python -m unittest discover -s tests          # 오프라인: LLM·모델 없이 (스크립트 응답), 1초 미만
+python tests/make_fixtures.py                 # 합성 픽스처 다시 만들기
+python tests/contract_test.py --url http://localhost:8765   # 실행 중인 서버의 응답을 openapi.yaml로 검증
+```
+
+## 알려진 한계
+
+- 프롬프트가 한국어라 결정·요약이 한국어로 저장돼요. 질문은 한국어·영어 모두 되지만(bge-m3), 다른 언어로 저장하려면 프롬프트를 바꿔야 해요.
+- 평가는 SWE-chat(영어 대화, 4개 레포)과 LLM이 만든 질문으로 했어요. 실제 사용 질문으로는 아직 평가하지 않았어요. `query_log.jsonl`에 쌓이는 질문으로 다시 평가하는 게 다음 단계예요.
+- transcript는 뒤에 덧붙기만 한다고 가정해요(append-only). 중간이 바뀐 파일은 새 메시지만 반영돼요.
+- MCP 도구로는 아직 노출하지 않았어요(REST만).

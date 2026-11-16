@@ -1,0 +1,116 @@
+"""agentmem command line.
+
+  agentmem init                      write agentmem.toml (edit sources / projects before the first update)
+  agentmem update [--plan] [--only STAGES] [--yes]
+                                     one lifecycle run over new / changed transcripts (--plan: count only, no LLM)
+  agentmem status                    store sizes, last run
+  agentmem ask "question" [--scope NAME] [--purpose TEXT] [--json]
+  agentmem serve [--host H] [--port P] [--no-llm] [--no-dense] [--no-log]
+global: -c / --config PATH (default ./agentmem.toml)
+"""
+import argparse, json, os, sys
+from . import config as C
+
+TEMPLATE = '''# agentmem configuration. Paths are relative to this file.
+
+[data]
+dir = "data"                       # decisions.db, episodes.db, embedding cache, logs
+
+# Transcript folders. Claude Code keeps one folder per working directory under ~/.claude/projects;
+# omp keeps sessions under ~/.omp/agent/sessions. Add one [[sources]] per folder you want to index.
+# [[sources]]
+# path = "~/.claude/projects/-Users-me-work-myapp"
+# glob = "*.jsonl"
+# exclude = []                     # fnmatch patterns; */subagents/* is always excluded
+
+# Projects (decision scope). A session belongs to the first project whose `match` is a prefix of its working directory
+# (absolute path) or a substring of it (anything else). The description is used when scope.fallback = "llm".
+# [[projects]]
+# name = "myapp"
+# description = "FastAPI + React data quality service"
+# match = ["~/work/myapp"]
+
+[scope]
+fallback = "cwd"                   # unmatched sessions: "cwd" (folder name) | "llm" (vote among projects) | "unknown"
+
+[llm]
+backend = "cli"                    # "cli" = claude -p (subscription; tools always disabled) | "api" = Anthropic API
+model = "claude-haiku-5-5"         # extraction, judging, answering
+judge_model = "claude-sonnet-5-5"  # evaluation only
+budget_usd = 10.0                  # stop a run after this much (per process)
+api_cap_usd = 30.0                 # api backend: total across all runs (ledger in the data dir)
+
+[episodes]
+summaries = true                   # L1 summary + category per episode (LLM, batched)
+
+[dense]
+enabled = "auto"                   # true | false | "auto" (on when torch + sentence-transformers are installed)
+models_dir = "models"              # bge-m3 and bge-reranker-v2-m3 (scripts/fetch_models.sh), else downloaded from Hugging Face
+
+[server]
+host = "127.0.0.1"                 # keep it local: episodes contain raw tool inputs and outputs
+port = 8765
+log = true                         # data/query_log.jsonl: one line per /v1/search and /v1/answer call
+'''
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog='agentmem', description='Decision memory over coding-agent transcripts')
+    ap.add_argument('-c', '--config', default='agentmem.toml')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('init')
+    u = sub.add_parser('update'); u.add_argument('--plan', action='store_true'); u.add_argument('--only'); u.add_argument('--yes', '-y', action='store_true')
+    sub.add_parser('status')
+    k = sub.add_parser('ask'); k.add_argument('question'); k.add_argument('--scope'); k.add_argument('--purpose'); k.add_argument('--k', type=int, default=5)
+    k.add_argument('--json', action='store_true'); k.add_argument('--no-dense', action='store_true')
+    s = sub.add_parser('serve'); s.add_argument('--host'); s.add_argument('--port', type=int)
+    for f in ('--no-llm', '--no-dense', '--no-log'): s.add_argument(f, action='store_true')
+    a = ap.parse_args(argv)
+
+    if a.cmd == 'init':
+        if os.path.exists(a.config): sys.exit(f'{a.config} exists; not overwritten')
+        open(a.config, 'w').write(TEMPLATE); print(f'wrote {a.config}: add [[sources]] and [[projects]], then `agentmem update --plan`'); return
+
+    cfg = C.load(a.config); C.setup_llm(cfg)
+    if a.cmd == 'status':
+        from .pipeline import status
+        print(json.dumps(status(cfg), ensure_ascii=False, indent=1)); return
+
+    if a.cmd == 'update':
+        from . import pipeline as P
+        if not cfg['sources']: sys.exit('no [[sources]] in the config')
+        p = P.plan(cfg); print(json.dumps(p, ensure_ascii=False, indent=1))
+        if a.plan: return
+        if not a.yes and p['new_or_changed'] and sys.stdin.isatty():
+            if input(f'process {p["new_or_changed"]} transcripts (~{p["extract_windows_approx"]} extraction calls + judging) with '
+                     f'{cfg["llm"]["backend"]} / {cfg["llm"]["model"]}? [y/N] ').strip().lower() != 'y': return
+        stages = [x.strip() for x in a.only.split(',')] if a.only else None
+        if stages and set(stages) - set(P.STAGES): sys.exit(f'unknown stage; choose from {P.STAGES}')
+        step, R = P.update(cfg, stages)
+        print(json.dumps({'step': step, **R.get('total', {})})); return
+
+    if a.cmd == 'ask':
+        import sqlite3
+        from . import answer as Q
+        if not os.path.exists(cfg.p('decisions.db')): sys.exit('no decision store yet: run agentmem update')
+        con = sqlite3.connect(cfg.p('decisions.db'))
+        D = None if a.no_dense else C.setup_dense(cfg)
+        idx = D.Index(cfg.p('dense.pt'), 'decisions').sync(D.decision_rows(con), log=lambda m: print(m, file=sys.stderr)) if D else None
+        res, hits, q = Q.ask(con, a.question, a.purpose, a.scope, a.k, idx)
+        if a.json:
+            print(json.dumps({'query': q, 'result': res, 'candidates': Q.candidates_block(con, hits, res)}, ensure_ascii=False, indent=1, default=str)); return
+        print(f'질문: {q}\n상태: {res["status"]}')
+        if res['answer'] != '모름':
+            for d in res['chain']: print('  ' + Q._line(con, d))
+            print('  spec §4: ' + Q.why_block(con, res['answer'])['spec_line'])
+            c = Q.card(con, res['answer']); print(f'  근거: "{(c["quote"] or "")[:160]}"  (세션 {c["session"][:8]} #{c["msg_seq"]})')
+            for x in res.get('alternatives', []): print(f'  다른 답: {Q._line(con, x["answer"])}')
+        for x in res.get('partial_candidates', []): print(f'  부분 후보: {Q._line(con, x["id"])}')
+        print('후보: ' + ', '.join(f"{c['rank']}.{c['id']}({c.get('outcome')})" for c in Q.candidates_block(con, hits, res)))
+        return
+
+    if a.cmd == 'serve':
+        from .server import serve
+        serve(cfg, a.host, a.port, llm_on=not a.no_llm, dense_on=not a.no_dense, log=not a.no_log)
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,11 @@
+data/
+models/
+agentmem.toml
+*.db
+*.db-shm
+*.db-wal
+*.pt
+__pycache__/
+*.egg-info/
+.venv*/
+.DS_Store
