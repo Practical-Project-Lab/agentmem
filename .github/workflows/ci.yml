@@ -1,0 +1,39 @@
+# Branch flow: feature/xxx -> PR -> dev -> (tests pass) -> release (automatic merge)
+name: ci
+on:
+  pull_request:
+    branches: [dev, release]
+  push:
+    branches: [dev]
+permissions:
+  contents: write
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: install
+        run: pip install -e .
+      - name: offline tests (no LLM, no models)
+        run: python -m unittest discover -s tests -v
+  promote:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: merge dev into release
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout release
+          git merge --no-ff origin/dev -m "Merge dev into release (${GITHUB_SHA::7})"
+          git push origin release
