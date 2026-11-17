@@ -34,5 +34,11 @@ class Conflicts(unittest.TestCase):
         self.assertEqual(out['answer']['conflicts'][0]['with'], 'D-002')
         self.assertEqual(out['answer']['conflicts'][0]['topic'], '저장소 DB')
 
+    def test_in_memory_file(self):                                       # spec_skill looks decisions up by work file
+        from agentmem import mcp as M
+        f = M.call_tool(self.cfg, 'memory_file', {'file': 'db.py'})
+        d = {x['id']: x for x in (f.get('structuredContent') or f)['decisions']}
+        self.assertEqual([(c['with'], c['topic']) for c in d['D-001']['conflicts']], [('D-002', '저장소 DB')])
+
 if __name__ == '__main__':
     unittest.main()
