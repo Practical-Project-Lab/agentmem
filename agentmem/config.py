@@ -8,7 +8,8 @@
             cwd     : unmatched sessions get the last folder name of their working directory
             llm     : unmatched sessions are assigned by an LLM vote among [[projects]] (needs descriptions)
             unknown : unmatched sessions get scope "unknown"
-[llm]       backend, model, judge_model, budget_usd, api_cap_usd
+[llm]       backend, model, judge_model, budget_usd, api_cap_usd; api backend: api_keys_file, force_model, effort,
+            max_retries, timeout_s
 [dense]     enabled = true | false | "auto", models_dir
 [server]    host, port, log
 """
@@ -19,7 +20,8 @@ DEFAULT = {
     'sources': [],
     'projects': [],
     'scope': {'fallback': 'cwd'},
-    'llm': {'backend': 'cli', 'model': 'claude-haiku-5-5', 'judge_model': 'claude-sonnet-5-5', 'budget_usd': 10.0, 'api_cap_usd': 30.0},
+    'llm': {'backend': 'cli', 'model': 'claude-haiku-5-5', 'judge_model': 'claude-sonnet-5-5', 'budget_usd': 10.0, 'api_cap_usd': 30.0,
+            'api_keys_file': None, 'force_model': None, 'effort': None, 'max_retries': 4, 'timeout_s': 600},
     'episodes': {'summaries': True},
     'dense': {'enabled': 'auto', 'models_dir': 'models'},
     'server': {'host': '127.0.0.1', 'port': 8765, 'log': True},
@@ -60,8 +62,13 @@ def load(path='agentmem.toml'):
 def setup_llm(c):
     from . import llm
     L = c['llm']
+    kf = L.get('api_keys_file')
+    if kf and not os.path.isabs(os.path.expanduser(kf)): kf = os.path.join(os.path.dirname(c.path) if c.path else os.getcwd(), kf)
+    if L.get('effort') not in (None, 'low', 'medium', 'high', 'xhigh', 'max'): raise ValueError('llm.effort must be low | medium | high | xhigh | max')
     llm.configure(backend=L['backend'], model=L['model'], judge_model=L['judge_model'], budget=float(L['budget_usd']),
-                  api_cap=float(L['api_cap_usd']), data_dir=c['data']['dir'])
+                  api_cap=float(L['api_cap_usd']), data_dir=c['data']['dir'], api_keys_file=kf and os.path.expanduser(kf),
+                  force_model=L.get('force_model') or None, effort=L.get('effort'), max_retries=int(L['max_retries']),
+                  timeout=float(L['timeout_s']))
 
 def setup_dense(c):
     """returns the dense module when enabled and importable, else None"""
