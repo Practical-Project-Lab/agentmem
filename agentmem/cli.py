@@ -6,7 +6,8 @@
   agentmem status                    store sizes, last run
   agentmem llm-check                 one tiny call through the configured backend (keys, model, cost)
   agentmem ask "question" [--scope NAME] [--purpose TEXT] [--json]
-  agentmem serve [--host H] [--port P] [--no-llm] [--no-dense] [--no-log]
+  agentmem serve [--host H] [--port P] [--no-llm] [--no-dense] [--no-log]      REST API + POST /mcp
+  agentmem mcp [--no-llm] [--no-dense] [--no-log]                              MCP server on stdio (for agent plugins)
 global: -c / --config PATH (default ./agentmem.toml)
 """
 import argparse, json, os, sys
@@ -73,6 +74,8 @@ def main(argv=None):
     k.add_argument('--json', action='store_true'); k.add_argument('--no-dense', action='store_true')
     s = sub.add_parser('serve'); s.add_argument('--host'); s.add_argument('--port', type=int)
     for f in ('--no-llm', '--no-dense', '--no-log'): s.add_argument(f, action='store_true')
+    m = sub.add_parser('mcp')
+    for f in ('--no-llm', '--no-dense', '--no-log'): m.add_argument(f, action='store_true')
     a = ap.parse_args(argv)
 
     if a.cmd == 'init':
@@ -127,6 +130,10 @@ def main(argv=None):
         for x in res.get('partial_candidates', []): print(f'  부분 후보: {Q._line(con, x["id"])}')
         print('후보: ' + ', '.join(f"{c['rank']}.{c['id']}({c.get('outcome')})" for c in Q.candidates_block(con, hits, res)))
         return
+
+    if a.cmd == 'mcp':
+        from .mcp import stdio
+        stdio(cfg, llm_on=not a.no_llm, dense_on=not a.no_dense, log=not a.no_log); return
 
     if a.cmd == 'serve':
         from .server import serve

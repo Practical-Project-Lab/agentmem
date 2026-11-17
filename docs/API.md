@@ -102,8 +102,8 @@ L1 요약과 카테고리를 빼면 모두 **원본 transcript에서 기계적�
 - `CLASSIFIER_FAILED`: 카테고리 자동 분류 실패. `category_mode=boost`면 카테고리 없이 검색을 계속하고 `query.category: null`과 `warnings[]`에 이 코드를 넣어요. `filter`면 503으로 실패해요(무엇으로 거를지 모르니까요). `category_mode=ignore`면 분류기를 아예 부르지 않아요.
 - `INTERNAL`
 
-## 7. MCP 도구 (계획)
-아직 구현하지 않았어요. 같은 스키마를 MCP 도구(`search_history`, `answer_decision`, `get_episode`)로 여는 게 다음 단계예요.
+## 7. MCP 도구
+같은 스키마를 MCP 도구로도 열어요(`agentmem mcp` stdio, `POST /mcp` HTTP). `memory_ask`(= `/v1/answer`), `memory_search`(= `/v1/search`), `memory_episode`(= `GET /v1/episodes/{id}`), `memory_file`, `memory_status`. 사용법은 README의 "MCP로 에이전트에 붙이기"에 있어요.
 
 ## 8. 참조 서버 (`server.py`)
 표준 라이브러리만으로 돌아가요(`http.server` + SQLite FTS5). torch·sentence-transformers가 있으면 dense 검색이 켜져요. 저장소는 `store.py`가 만들어요.
