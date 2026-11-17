@@ -40,7 +40,7 @@ TOOLS = [
      'inputSchema': {'type': 'object', 'additionalProperties': False, 'required': ['question'], 'properties': {
          'question': {**_STR, 'description': 'what you need to know, e.g. "DB 마이그레이션은 어떤 도구로 하기로 했나?"'},
          'purpose': {**_STR, 'description': 'what you are doing right now (helps pick the right decision)'},
-         'scope': {**_STR, 'description': 'project name (see memory_status.by_scope); omit to search every project'},
+         'scope': {**_STR, 'description': 'project name (see memory_status.projects). Required when the memory holds several projects'},
          'k': {'type': 'integer', 'minimum': 1, 'maximum': 10, 'description': 'candidates shown to the answerer (default 5)'}}},
      'annotations': _RO},
     {'name': 'memory_search', 'title': 'Search past episodes',
@@ -48,7 +48,7 @@ TOOLS = [
                     'Each hit has the request, the final reply, an L1 summary, files and decisions made in it.',
      'inputSchema': {'type': 'object', 'additionalProperties': False, 'required': ['query'], 'properties': {
          'query': _STR,
-         'scope': {**_STR, 'description': 'project name; omit for every project'},
+         'scope': {**_STR, 'description': 'project name. Required when the memory holds several projects'},
          'files': {'type': 'array', 'items': _STR, 'description': 'only episodes that modified one of these files (suffix match)'},
          'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20}}},
      'annotations': _RO},
@@ -64,6 +64,7 @@ TOOLS = [
                     'Call before changing a file whose history you do not know.',
      'inputSchema': {'type': 'object', 'additionalProperties': False, 'required': ['file'], 'properties': {
          'file': {**_STR, 'description': 'basename or path suffix, e.g. "db.py" or "app/db.py"'},
+         'scope': {**_STR, 'description': 'project name. Required when the memory holds several projects'},
          'question': {**_STR, 'description': 'optional: order the decisions by relevance to this'},
          'limit': {'type': 'integer', 'minimum': 1, 'maximum': 50}}},
      'annotations': _RO},
@@ -76,7 +77,7 @@ TOOLS = [
      'inputSchema': {'type': 'object', 'additionalProperties': False, 'required': ['feature'], 'properties': {
          'feature': {**_STR, 'description': 'feature name, e.g. "충돌 감지·해결"'},
          'purpose': {**_STR, 'description': 'handoff situation: who takes over and what they must understand'},
-         'scope': {**_STR, 'description': 'project name'},
+         'scope': {**_STR, 'description': 'project name. Required when the memory holds several projects (unless episode_ids are given)'},
          'files': {'type': 'array', 'items': _STR, 'description': 'files of the feature (narrows episodes and linked decisions)'},
          'episode_ids': {'type': 'array', 'items': _STR, 'maxItems': 10, 'description': 'use these episodes instead of searching'},
          'max_items': {'type': 'integer', 'minimum': 1, 'maximum': 5, 'description': 'episodes taken from the search (default 2)'},
@@ -121,6 +122,8 @@ def call_tool(cfg, name, args):
         import sqlite3
         from . import answer as Q
         if not isinstance(args.get('file'), str) or not args['file'].strip(): raise ToolError('INVALID_ARGUMENT', 'file (string) is required')
+        try: SV.select(args.get('scope'))
+        except SV.ApiError as e: raise ToolError(e.code, e.msg)
         if not SV.CFG['ddb']: raise ToolError('INDEX_UNAVAILABLE', 'no decision store yet: run agentmem update')
         con = sqlite3.connect(SV.CFG['ddb'])
         try:

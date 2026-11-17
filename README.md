@@ -67,6 +67,7 @@ agentmem serve                    # http://127.0.0.1:8765
 ```toml
 [data]
 dir = "data"
+layout = "per_project"                        # 프로젝트마다 data/<프로젝트>/ 폴더 (기본). "single"이면 data/ 하나에 모두
 
 [[sources]]                                   # Claude Code: 작업 폴더마다 ~/.claude/projects 아래 폴더 하나
 path = "~/.claude/projects/-Users-me-work-todoapp"
@@ -164,7 +165,17 @@ REST `POST /v1/document_pack`, MCP `memory_doc_pack`, `/v1/answer`의 `want.temp
 
 ## 데이터와 보안
 
-- 모든 데이터는 `[data] dir`(기본 `./data`)에만 저장돼요: `decisions.db`, `episodes.db`, `dense.pt`, `llm_calls.jsonl`, `query_log.jsonl`.
+- 모든 데이터는 `[data] dir`(기본 `./data`)에만 저장돼요. 기본(`layout = "per_project"`)은 프로젝트마다 폴더를 따로 둬요.
+  ```
+  data/
+    routes.json            세션(transcript) → 프로젝트. 한 번 정하면 바뀌지 않아요
+    llm_calls.jsonl  api_ledger.jsonl  query_log.jsonl      (모든 프로젝트 공용)
+    todoapp/               decisions.db  episodes.db  dense.pt
+    team__notes/           (프로젝트 이름의 / 는 __ 로)
+  ```
+- 프로젝트마다 저장소가 따로라서, 결정의 대체·중복·경합 판정은 같은 프로젝트 안에서만 해요. 프로젝트 하나를 지우거나 다른 사람에게 넘길 때는 그 폴더만 다루면 돼요.
+- 예전처럼 `data/`에 저장소 하나가 있으면 `agentmem split`이 프로젝트별 폴더로 나눠요(LLM 없음, 원본은 `data/_single_backup/`에 남겨요). 프로젝트 사이의 관계·경합은 이때 빠져요.
+- 서버(`agentmem serve`, `agentmem mcp`)는 모든 프로젝트를 한 번에 열어요. 프로젝트가 여러 개면 요청에 `scope`(프로젝트 이름)를 줘야 해요. 에피소드·세션을 ID로 열 때는 필요 없어요.
 - 메시지는 저장 전에 API 키·토큰·비밀번호·개인 키 패턴을 가려요(`transcripts.SECRET`). 완벽하지 않으니 데이터 폴더는 원본 transcript와 같은 수준으로 다뤄 주세요.
 - 서버는 기본으로 `127.0.0.1`에만 열려요. 에피소드에는 도구 입력·출력 원문이 들어 있어요.
 - LLM으로 보내는 건 transcript 내용이에요. 외부로 보내면 안 되는 대화가 있는 폴더는 `[[sources]]`에서 빼거나 `exclude`로 거르세요.

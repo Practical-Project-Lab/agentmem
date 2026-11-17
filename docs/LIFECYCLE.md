@@ -19,6 +19,7 @@
 - 결정 추출에 쓰는 메시지는 사람이 읽는 텍스트만이에요. 도구 호출·결과, `isMeta`, 사이드체인, compaction 요약, 하네스가 넣은 메시지(`<command-`, `<task-notification>` 등)는 빼고, `<system-reminder>`는 지워요. 2만 자가 넘는 메시지는 앞 2천 자만 써요.
 - 저장 전에 비밀값 패턴(API 키, GitHub·HF 토큰, AWS 키, 개인 키, `password=` 등)을 가려요.
 - **scope(프로젝트)** 는 세션의 작업 폴더(`cwd`)로 정해요. `[[projects]]`의 `match` 순서대로 맞춰 보고, 없으면 `scope.fallback`을 따라요. 한 번 정한 세션의 scope는 바뀌지 않아요.
+- 기본 레이아웃(`[data] layout = "per_project"`)에서는 이 판정을 단계 1보다 먼저 해서 transcript를 프로젝트로 나누고(`data/routes.json`), 아홉 단계를 프로젝트마다 `data/<프로젝트>/` 저장소에서 따로 돌려요. 그래서 아래 단계의 비교(추출 때 보는 활성 결정, compete, dedup)는 모두 한 프로젝트 안에서만 일어나요.
   - 연구 프로토타입은 창(window)마다 LLM이 프로젝트를 골랐어요. 실제 사용에서는 작업 폴더가 거의 항상 프로젝트를 알려 줘서 규칙으로 바꿨어요. 작업 폴더가 없거나 섞여 있으면 `fallback = "llm"`을 쓰면 돼요(세션당 1번 호출).
 
 ## 3. extract: 결정 추출

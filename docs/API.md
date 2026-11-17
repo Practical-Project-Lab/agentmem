@@ -51,7 +51,7 @@ POST /v1/answer
 {
   "query": "create Run → dispatch → 브로커 실패 시 failed 처리 순서가 중복된 건 어떻게 처리하기로 했나?",
   "purpose": "스케줄 dispatch 로직을 고치려 한다",    // 선택. 질문 뒤에 "(작업: …)"으로 붙여요
-  "scope": "DataQ",                                   // 선택. 결정 scope = 레포 이름. repo_id(owner/name)를 줘도 돼요
+  "scope": "DataQ",                                   // 결정 scope = 프로젝트 이름. 프로젝트 저장소가 여러 개면 필수. repo_id를 줘도 돼요
   "k": 5,                                             // 답변기에 보여 줄 후보 수
   "caller": "main-agent"                              // 선택. 질문 기록에만 남아요
 }

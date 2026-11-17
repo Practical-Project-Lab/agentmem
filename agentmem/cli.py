@@ -3,7 +3,8 @@
   agentmem init                      write agentmem.toml (edit sources / projects before the first update)
   agentmem update [--plan] [--only STAGES] [--yes]
                                      one lifecycle run over new / changed transcripts (--plan: count only, no LLM)
-  agentmem status                    store sizes, last run
+  agentmem status                    store sizes per project, last run
+  agentmem split                     move a single-folder store (data/decisions.db ...) into one folder per project
   agentmem llm-check                 one tiny call through the configured backend (keys, model, cost)
   agentmem ask "question" [--scope NAME] [--purpose TEXT] [--json]
   agentmem doc "feature" [--purpose TEXT] [--scope NAME] [--files F ...] [--episodes ID ...] [--json]
@@ -19,7 +20,9 @@ from . import config as C
 TEMPLATE = '''# agentmem configuration. Paths are relative to this file.
 
 [data]
-dir = "data"                       # decisions.db, episodes.db, embedding cache, logs
+dir = "data"                       # data root
+layout = "per_project"             # one folder per project: data/<project>/{decisions.db, episodes.db, dense.pt};
+                                   # "single" = everything in data/ (decisions of all projects compared together)
 
 # Transcript folders. Claude Code keeps one folder per working directory under ~/.claude/projects;
 # omp keeps sessions under ~/.omp/agent/sessions. Add one [[sources]] per folder you want to index.
@@ -72,7 +75,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('init')
     u = sub.add_parser('update'); u.add_argument('--plan', action='store_true'); u.add_argument('--only'); u.add_argument('--yes', '-y', action='store_true')
-    sub.add_parser('status'); sub.add_parser('llm-check')
+    sub.add_parser('status'); sub.add_parser('llm-check'); sub.add_parser('split')
     k = sub.add_parser('ask'); k.add_argument('question'); k.add_argument('--scope'); k.add_argument('--purpose'); k.add_argument('--k', type=int, default=5)
     k.add_argument('--json', action='store_true'); k.add_argument('--no-dense', action='store_true')
     d = sub.add_parser('doc'); d.add_argument('feature'); d.add_argument('--purpose', default=''); d.add_argument('--scope')
@@ -101,6 +104,10 @@ def main(argv=None):
             info.update(keys=[lab for lab, _ in L._keys()], set_aside=sorted(L._KEYS['dead']), ledger_total_usd=round(L.api_spent(), 4),
                         api_cap_usd=L.CFG['api_cap'])
         print(json.dumps(info, ensure_ascii=False, indent=1)); return
+    if a.cmd == 'split':
+        from .pipeline import split
+        if not cfg.per_project: sys.exit('[data] layout = "single": nothing to split (set layout = "per_project" first)')
+        print(json.dumps(split(cfg), ensure_ascii=False, indent=1)); return
     if a.cmd == 'status':
         from .pipeline import status
         print(json.dumps(status(cfg), ensure_ascii=False, indent=1)); return
@@ -116,15 +123,20 @@ def main(argv=None):
         stages = [x.strip() for x in a.only.split(',')] if a.only else None
         if stages and set(stages) - set(P.STAGES): sys.exit(f'unknown stage; choose from {P.STAGES}')
         step, R = P.update(cfg, stages)
-        print(json.dumps({'step': step, **R.get('total', {})})); return
+        print(json.dumps({'step': step, **R.get('total', {})}, ensure_ascii=False)); return
 
     if a.cmd == 'ask':
         import sqlite3
         from . import answer as Q
-        if not os.path.exists(cfg.p('decisions.db')): sys.exit('no decision store yet: run agentmem update')
-        con = sqlite3.connect(cfg.p('decisions.db'))
+        stores = cfg.stores()
+        if a.scope in stores: pc = stores[a.scope]
+        elif len(stores) == 1: pc = next(iter(stores.values()))
+        elif not stores: sys.exit('no decision store yet: run agentmem update')
+        else: sys.exit(f'several projects: pass --scope (one of {sorted(stores)})')
+        if not os.path.exists(pc.p('decisions.db')): sys.exit('no decision store yet: run agentmem update')
+        con = sqlite3.connect(pc.p('decisions.db'))
         D = None if a.no_dense else C.setup_dense(cfg)
-        idx = D.Index(cfg.p('dense.pt'), 'decisions').sync(D.decision_rows(con), log=lambda m: print(m, file=sys.stderr)) if D else None
+        idx = D.Index(pc.p('dense.pt'), 'decisions').sync(D.decision_rows(con), log=lambda m: print(m, file=sys.stderr)) if D else None
         res, hits, q = Q.ask(con, a.question, a.purpose, a.scope, a.k, idx)
         if a.json:
             print(json.dumps({'query': q, 'result': res, 'candidates': Q.candidates_block(con, hits, res)}, ensure_ascii=False, indent=1, default=str)); return

@@ -38,7 +38,7 @@ class DocPack(unittest.TestCase):
     def test_search_picks_episodes_and_follow_ups(self):
         p = self.pack(scope='todoapp', max_items=2)['pack']
         self.assertEqual(len(p['episodes']), 2)
-        self.assertEqual(p['episodes'], sorted(p['episodes'], key=lambda i: ES.episode(ES.connect(self.cfg.p('episodes.db')), i)['time']['start']))
+        self.assertEqual(p['episodes'], sorted(p['episodes'], key=lambda i: ES.episode(ES.connect(self.cfg.for_project('todoapp').p('episodes.db')), i)['time']['start']))
         if p['episodes'][1:]:
             self.assertTrue(any(f['kind'] == 'follow_up_report' for s in p['sections'] for f in s['facts']))
 
