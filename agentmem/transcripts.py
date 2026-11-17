@@ -3,6 +3,7 @@
 formats (auto-detected, same detection as episodes.py)
   claude-code : ~/.claude/projects/<dir>/<session>.jsonl   records type=user|assistant, message.content = str | blocks
   omp         : ~/.omp/agent/sessions/**.jsonl            records type=message, message.role = user|assistant
+  pi          : ~/.pi/agent/sessions/--<cwd>--/*.jsonl    same records as omp; only the active branch of the id/parentId tree
 normalized message = (role, ts, text): only human-readable text (tool calls / results are left to the episode store),
 <system-reminder> blocks removed, secrets masked, harness / meta / sidechain / compaction-summary records skipped.
 """
@@ -43,7 +44,8 @@ def read(path):
         try: lines.append(json.loads(l))
         except Exception: continue
     fmt = EP.detect_format(path); cwd = collections.Counter(); msgs = []; title = None
-    if fmt == 'omp':
+    if fmt == 'pi': lines = EP.active_branch(lines)
+    if fmt in ('omp', 'pi'):
         sid = os.path.splitext(os.path.basename(path))[0].split('_', 1)[-1]
         for d in lines:
             if d.get('cwd'): cwd[d['cwd']] += 1
