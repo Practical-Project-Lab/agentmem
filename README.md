@@ -41,7 +41,6 @@ git clone <this repo> && cd agentmem
 python3.11 -m venv .venv && . .venv/bin/activate
 pip install -e .                 # 최소 설치: BM25 검색만
 pip install -e ".[dense]"        # 권장: bge-m3 + reranker (하이브리드 검색, 중복 병합). torch 포함
-pip install -e ".[ast]"          # 선택: 수정한 코드의 함수·클래스 위치 (tree-sitter)
 pip install -e ".[api]"          # 선택: Anthropic API 백엔드
 scripts/fetch_models.sh          # 선택: 모델 4.5GB를 ./models에 미리 받기 (없으면 첫 실행 때 Hugging Face에서 받아요)
 ```

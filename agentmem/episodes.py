@@ -1,7 +1,7 @@
 """Episode builder: raw agent transcript -> episodes in the shape of the API's `Episode` (api/openapi.yaml).
 
 episode = one real user request -> everything the agent did until the next real user request.
-Deterministic fields (no LLM): project path, timestamps, turns, L2 code, L3 tool calls, modification history, AST,
+Deterministic fields (no LLM): project path, timestamps, turns, L2 code, L3 tool calls, modification history,
 final agent reply, agent kind / model, compactions.
 LLM fields (Haiku, one call per batch): L1 summary, category (fixed list).
 
@@ -31,63 +31,6 @@ SYNTHETIC_PREFIXES = (
     '[Request interrupted')
 
 LANG = {'.cs': 'c_sharp', '.py': 'python', '.ts': 'typescript', '.tsx': 'tsx', '.js': 'typescript', '.jsx': 'tsx'}
-DECL = {  # node types treated as named scopes for symbol paths
-    'c_sharp': ('namespace_declaration', 'file_scoped_namespace_declaration', 'class_declaration', 'struct_declaration', 'record_declaration',
-                'interface_declaration', 'enum_declaration', 'method_declaration', 'constructor_declaration', 'property_declaration',
-                'local_function_statement'),
-    'python': ('class_definition', 'function_definition'),
-    'typescript': ('class_declaration', 'interface_declaration', 'function_declaration', 'method_definition', 'lexical_declaration', 'enum_declaration'),
-    'tsx': ('class_declaration', 'interface_declaration', 'function_declaration', 'method_definition', 'lexical_declaration', 'enum_declaration')}
-
-_PARSERS = {}
-def parser(lang):
-    if lang in _PARSERS: return _PARSERS[lang]
-    try:
-        from tree_sitter import Language, Parser
-        if lang == 'c_sharp': import tree_sitter_c_sharp as m; L = Language(m.language())
-        elif lang == 'python': import tree_sitter_python as m; L = Language(m.language())
-        else:
-            import tree_sitter_typescript as m; L = Language(m.language_tsx() if lang == 'tsx' else m.language_typescript())
-        _PARSERS[lang] = Parser(L)
-    except Exception:
-        _PARSERS[lang] = None
-    return _PARSERS[lang]
-
-def _name(node):
-    n = node.child_by_field_name('name')
-    if n is None and node.type == 'lexical_declaration':
-        d = next((c for c in node.named_children if c.type == 'variable_declarator'), None)
-        n = d.child_by_field_name('name') if d else None
-    return n.text.decode('utf-8', 'replace') if n is not None else None
-
-def ast_location(path, new_text, start_line, end_line, change):
-    """symbol path of the smallest declaration scopes enclosing [start_line, end_line] (1-based) in new_text."""
-    lang = LANG.get(os.path.splitext(path or '')[1].lower())
-    p = parser(lang) if lang else None
-    if not p or new_text is None: return {'file': path, 'language': lang, 'parsed': False, 'line_range': [start_line, end_line], 'change': change}
-    tree = p.parse(new_text.encode('utf-8'))
-    node = tree.root_node.named_descendant_for_point_range((max(start_line - 1, 0), 0), (max(end_line - 1, 0), 10_000))
-    leaf_type = node.type if node else None
-    path_nodes = []
-    while node is not None:
-        if node.type in DECL[lang]: path_nodes.append(node)
-        node = node.parent
-    path_nodes.reverse()
-    label = lambda n: f'{n.type.replace("_declaration", "").replace("_definition", "")}:{_name(n) or "?"}'
-    # range wider than any single declaration (e.g. a whole-file Write): list the declarations it touches instead
-    touches = []
-    if not path_nodes or path_nodes[-1].type.startswith(('namespace', 'file_scoped')):
-        def walk(n, depth=0):
-            for ch in n.named_children:
-                if ch.end_point[0] + 1 < start_line or ch.start_point[0] + 1 > end_line: continue
-                if ch.type in DECL[lang] and not ch.type.startswith(('namespace', 'file_scoped')): touches.append(label(ch))
-                elif depth < 3: walk(ch, depth + 1)
-        walk(tree.root_node)
-    return {'file': path, 'language': lang, 'parsed': True,
-            'symbol_path': [label(n) for n in path_nodes], 'touches': touches[:12],
-            'node_type': leaf_type, 'line_range': [start_line, end_line], 'change': change,
-            'has_syntax_error': tree.root_node.has_error}
-
 def unified(patch):
     out = []
     for h in patch or []:
@@ -144,7 +87,7 @@ def detect_format(raw_path):
 def _new_episode(sid, n, prompt, ts, seq, model, steering=False):
     return {'episode_id': f'{sid}#{n}', 'session_id': sid, 'prompt': prompt, 'steering': steering,
             'cwd': collections.Counter(), 'ts': [ts, ts], 'seq': [seq, seq], 'user_msgs': 1, 'assistant_ids': set(),
-            'interrupts': 0, 'final_text': '', 'L3': [], 'L2': [], 'mods': [], 'ast': [],
+            'interrupts': 0, 'final_text': '', 'L3': [], 'L2': [], 'mods': [],
             'models': collections.Counter(), 'model_at_start': model, 'compactions': []}
 
 def _l3(useq, ts, name, inp, res, is_err):
@@ -211,20 +154,11 @@ def build_claude_code(lines, sid):
                 if is_err: rec['error'] = cap(res)[0][:300]
                 cur['mods'].append(rec)
                 if not is_err and u.get('structuredPatch') is not None:
-                    patch = u['structuredPatch']; orig = u.get('originalFile')
-                    if name == 'Write': new = u.get('content') or inp.get('content')
-                    elif orig is not None and u.get('oldString') is not None:
-                        new = orig.replace(u['oldString'], u.get('newString', ''), -1 if u.get('replaceAll') else 1)
-                    else: new = None
+                    patch = u['structuredPatch']
+                    new = (u.get('content') or inp.get('content')) if name == 'Write' else None
                     cur['L2'].append({'file': fp, 'language': LANG.get(os.path.splitext(fp or '')[1].lower()), 'op': 'write' if name == 'Write' else 'edit',
                                       'diff': unified(patch) if patch else None,
                                       'snippet': (u.get('newString') if name != 'Write' else (new or '')[:1500])})
-                    if patch:
-                        for h in patch:
-                            cur['ast'].append(ast_location(fp, new, h['newStart'], h['newStart'] + max(h['newLines'], 1) - 1,
-                                                           'added' if (name == 'Write' and orig is None) else 'modified'))
-                    elif new is not None:   # Write of a new file: whole file
-                        cur['ast'].append(ast_location(fp, new, 1, new.count('\n') + 1, 'added'))
             elif name in SHELL_TOOLS:
                 out = ((u.get('stdout') or '') + (u.get('stderr') or '')) if u else cap(res)[0]
                 _check(cur, useq, ts, str(inp.get('command', '')), out, is_err)
@@ -293,7 +227,7 @@ def to_episode(e, agent, repo, transcript_path):
                    'steering': e['steering'], 'summary': None, 'decisions': []},
             'L2': e['L2'],
             'L3': {'total': len(e['L3']), 'offset': 0, 'items': e['L3']}},
-        'modifications': e['mods'], 'ast': e['ast'],
+        'modifications': e['mods'],
         'source': {'agent': agent, 'model': model, 'transcript_path': transcript_path, 'compactions': e['compactions']}}
 
 def build(raw_path, repo=None, with_session=False):
