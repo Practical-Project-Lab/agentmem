@@ -31,7 +31,7 @@ POST /v1/search
   "category": null,                 // null이면 자동 지정, 값을 주면 그대로 사용(source=user)
   "category_mode": "boost",         // filter | boost | ignore
   "filters": { "project_path": "/Users/.../monodreams", "time_from": "2026-02-01T00:00:00Z",
-               "files": ["TransformCollisionDetectionSystem.cs"], "symbols": ["method:Update"], "tools": ["mcp__exa__web_search_exa"],
+               "files": ["TransformCollisionDetectionSystem.cs"], "tools": ["mcp__exa__web_search_exa"],
                "agents": ["claude-code"], "episode_ids": null, "exclude_ids": ["…#3"] },   // episode_ids = 이 안에서만 순위, exclude_ids = 이미 본 것 제외
   "detail": ["L1"],                 // 필요한 계층만. 기본값 L1
   "l3_limit": 20, "limit": 5, "cursor": null,
@@ -82,7 +82,7 @@ POST /v1/answer
 | 5. 시도 이력 | 6번에 합침 | | |
 | 6. 수정 이력 | `episode.modifications[]` | 편집·쓰기(`attempt` = 같은 파일 n번째 수정, `outcome` = applied/error/user_modified) + 빌드·테스트 실행(`kind=check`, passed/failed) + 계획 문서 편집(`plan_edit`) | 없음 |
 | 7. 카테고리 | `episode.category`(에피소드), `query.category`(질의) | Haiku, 같은 고정 목록 | 있음 |
-| 8. AST | `episode.ast[]` (symbol_path, touches, node_type, line_range, change) | 수정된 파일(`originalFile`에 편집 적용)을 tree-sitter로 파싱해, 바뀐 줄을 감싸는 선언 경로를 찾음 | 없음 |
+| 8. AST | 제공하지 않음 | 대화 중 수정 기준의 위치는 사람의 수정·이후 커밋과 어긋나서 뺐어요. 코드 위치는 L2 diff와 수정 이력의 파일로 확인해요 | |
 
 L1 요약과 카테고리를 빼면 모두 **원본 transcript에서 기계적으로 뽑아요.** LLM이 만든 필드에는 `source: "llm"`을 붙여요.
 
@@ -115,7 +115,7 @@ agentmem serve --no-dense           # BM25만
 python tests/contract_test.py --url http://localhost:8765 [--llm]   # 응답을 openapi.yaml로 검증 (pyyaml, jsonschema 필요)
 ```
 
-- **검색기:** FTS5 trigram BM25(열 가중치 request 1, final_reply 0.5, summary 1.5, files 2, symbols 2, tools 0.5)에 두 글자 단어 매칭을 더해요. trigram 색인은 세 글자 미만 단어를 못 찾는데, 한국어 단어 대부분이 두 글자라(충돌, 판정) 같은 열에서 `instr`로 따로 찾고 같은 가중치로 점수를 더해요. 카테고리 `boost`는 일치하면 ×1.5, 후보 카테고리면 ×1.2예요.
+- **검색기:** FTS5 trigram BM25(열 가중치 request 1, final_reply 0.5, summary 1.5, files 2, tools 0.5)에 두 글자 단어 매칭을 더해요. trigram 색인은 세 글자 미만 단어를 못 찾는데, 한국어 단어 대부분이 두 글자라(충돌, 판정) 같은 열에서 `instr`로 따로 찾고 같은 가중치로 점수를 더해요. 카테고리 `boost`는 일치하면 ×1.5, 후보 카테고리면 ×1.2예요.
 - **Dense (v1.2):** `pip install "agentmem[dense]"`로 torch와 sentence-transformers를 설치하면 `agentmem/dense.py`가 에피소드(요청 앞 1,500자 + L1 요약)와 결정(`결정 | 인용`)을 bge-m3로 임베딩해요. `/v1/search`는 같은 필터 안에서 dense 상위 50개를 BM25 순위와 RRF(k=60)로 합쳐요. dense로 찾은 결과는 `matched_on`에 `dense`가 붙어요. `retriever: "bm25"`로 끌 수 있어요. 임베딩은 데이터 폴더의 `dense.pt`에 캐시하고 `agentmem update`의 index 단계와 서버 시작 때 새로 들어오거나 바뀐 행만 다시 계산해요(처음 한 번: Apple M 계열 mps에서 결정 4,196개 90초, 에피소드 5,417개 5분 남짓).
 - **에피소드 검색 비교(SWE-chat 405개 세션, 한국어 질문, 정답 = 그 결정이 나온 에피소드, 상위 1/5/10개 안에 정답이 든 비율):**
 
@@ -130,7 +130,6 @@ python tests/contract_test.py --url http://localhost:8765 [--llm]   # 응답을 
 - **결정 연결:** 같은 세션에서 에피소드 시간 범위 안에 나온 결정을 `L1.decisions`에 붙여요.
 
 ## 9. 알려진 문제
-- **C# 12 기본 생성자:** tree-sitter C# 문법이 이 구문을 완전히 파싱하지 못해서 `has_syntax_error: true`가 나와요. 함수·클래스 경로는 맞게 나와요.
 - **L1 요약에 다른 에피소드 내용이 섞임:** 여러 에피소드를 한 번에 요약하면 뒤 에피소드의 결과가 앞 요약에 들어갔어요. 프롬프트에 "해당 에피소드 블록만 쓴다"는 규칙을 넣어 고쳤어요. 에피소드마다 따로 호출하는 게 더 안전해요.
 - **질의와 원문의 언어가 다르면 BM25가 못 찾아요:** 원문이 영어고 질의가 한국어면 BM25로는 거의 못 찾아요. dense(bge-m3)를 켜면 풀려요(8절 표). torch가 없는 환경에서는 BM25만 써요.
 - **팀원 메시지가 에피소드로 잡힘:** `<teammate-message …>`로 시작하는 사용자 메시지는 합성 메시지 목록에 없어서 실제 요청으로 세요.
