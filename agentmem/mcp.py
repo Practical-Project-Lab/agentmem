@@ -61,6 +61,7 @@ TOOLS = [
      'annotations': _RO},
     {'name': 'memory_file', 'title': 'Decisions about a file',
      'description': 'Current decisions linked to a file: edited in the episode the decision was made in, or named in it. '
+                    'Each decision carries why and conflicts (open conflicts with other decisions, same shape as memory_ask). '
                     'Call before changing a file whose history you do not know.',
      'inputSchema': {'type': 'object', 'additionalProperties': False, 'required': ['file'], 'properties': {
          'file': {**_STR, 'description': 'basename or path suffix, e.g. "db.py" or "app/db.py"'},
@@ -125,7 +126,7 @@ def call_tool(cfg, name, args):
         con = sqlite3.connect(SV.CFG['ddb'])
         try:
             rows = Q.by_file(con, args['file'].strip(), args.get('question'), limit=int(args.get('limit') or 20))
-            return {'file': args['file'], 'decisions': [dict(r, why=Q.why_block(con, r['id'])['spec_line']) for r in rows]}
+            return {'file': args['file'], 'decisions': [dict(r, why=Q.why_block(con, r['id'])['spec_line'], conflicts=Q.conflicts(con, r['id'])) for r in rows]}
         finally: con.close()
     if name == 'memory_doc_pack':
         return _api(SV.document_pack, dict(args, caller='mcp'))

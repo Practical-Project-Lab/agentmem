@@ -61,6 +61,7 @@ POST /v1/answer
 - **답이 없으면 닫아요:** `status`는 `found`(답 1개) / `multiple`(다른 프로젝트·시기·측면의 답이 여럿) / `not_found` / `partial_only`예요. 뒤의 두 경우 `answer`는 `null`이에요.
 - **부분 답은 답이 아니에요:** 질문의 일부만 정하는 결정은 `partial_candidates`에 따로 담아요(`asked`/`gives`에 검증기가 본 차이). SWE-chat 405개 세션 평가에서 이렇게 해서 답 없는 질문에 틀린 답을 내는 경우가 125 → 66으로 줄었어요(`docs/EVAL.md`).
 - **답 형식(`Decision`):** 결정문, 결정 시각, `why`(spec §4 줄 `<결정> — <이유>. 기각: <대안>`, 이유·기각 대안의 출처), `chain`(대체 이력, 오래된 것부터), `evidence`(세션, 메시지 번호, 원문 인용, 그 결정이 나온 `episode_id`). 에피소드를 `GET /v1/episodes/{id}?detail=L2,L3`로 펼치면 그때 한 작업을 볼 수 있어요.
+- **열린 충돌(`conflicts`):** 같은 질문에 다른 답을 주는데 아직 대체 관계로 정리되지 않은 다른 결정이에요. 예: `[{"with": "D-120", "topic": "E2E 테스트를 무엇부터 할지", "issue": 7, "since": "…"}]`. 없으면 빈 배열이에요. 대체 판정이 나서 정리되면 빠져요. MCP `memory_file`의 결정마다 같은 `conflicts`가 붙어요.
 - `candidates[]`에는 답변기가 본 후보와 각 후보의 결과(`selected` / `alternative` / `partial` / `rejected_by_verifier` / `evidence_failed` / `not_selected`)가 있어요.
 - LLM 호출은 질문 하나에 2~4번(답변기 1 + 고른 결정마다 검증 1)이에요. CLI 백엔드에서 10~40초 걸려요. `--no-llm`으로 띄운 서버나 `--decisions-db`가 없는 서버에서는 503 `INDEX_UNAVAILABLE`이에요.
 

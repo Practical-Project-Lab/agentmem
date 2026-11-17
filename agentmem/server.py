@@ -205,7 +205,8 @@ def decision_obj(con, dcon, Q, did, chain=None):
             'why': {'reason': w['reason'], 'reason_source': w['reason_source'], 'rejected': w['rejected'], 'spec_line': w['spec_line']},
             'chain': [{'id': d, 'decided_at': Q.card(dcon, d)['decided_at'], 'text': Q.card(dcon, d)['decision']} for d in ch],
             'evidence': {'session_id': c['session'], 'msg_seq': c['msg_seq'], 'quote': c['quote'],
-                         'episode_id': episode_of(con, c['session'], c['decided_at'])}}
+                         'episode_id': episode_of(con, c['session'], c['decided_at'])},
+            'conflicts': Q.conflicts(dcon, did)}
 
 def answer(body):
     """v0.6 decision store, answer v10: hybrid retrieval (BM25 + dense + rerank) -> answerer -> evidence check -> verifier.
