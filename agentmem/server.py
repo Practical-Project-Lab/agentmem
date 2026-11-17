@@ -4,6 +4,11 @@ started by `agentmem serve` (see cli.py). Endpoints: POST /v1/search, POST /v1/a
 GET /v1/episodes/{id}, GET /v1/sessions/{id}, POST /v1/classify, POST /v1/document_pack, GET /v1/categories (spec: openapi.yaml, docs/API.md),
 POST /mcp (MCP tools, agentmem/mcp.py, docs/MCP.md).
 Binds to 127.0.0.1 by default: episodes contain raw transcript content (tool inputs and outputs).
+
+One server serves every project store (layout per_project: <data>/<project>/). A request picks its store with `scope`
+(search: filters.repo_id too; episodes / sessions by id: the store that holds the session). With one store the scope is
+only a filter, as before; with several, a request without scope gets 400 listing the projects.
+CFG['db' | 'ddb' | 'ep_idx' | 'dec_idx'] resolve to the store picked for the current request (thread-local).
 """
 import json, os, re, sqlite3, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,7 +18,42 @@ from . import episode_store as S
 from .episodes import CATEGORIES
 
 API_VERSION = '1.2'
-CFG = {'cfg': None, 'db': None, 'ddb': None, 'llm': True, 'ep_idx': None, 'dec_idx': None, 'log': None}
+STORES = {}                      # project name ('' for layout single) -> {db, ddb, ep_idx, dec_idx}
+_cur = threading.local()
+
+class _Cfg(dict):
+    PER_STORE = ('db', 'ddb', 'ep_idx', 'dec_idx')
+    def __getitem__(self, k):
+        if k in self.PER_STORE: return current()[k]
+        return dict.__getitem__(self, k)
+
+CFG = _Cfg({'cfg': None, 'llm': True, 'log': None})
+
+def select(name=None):
+    """pick the store for this request"""
+    if name and name in STORES: _cur.name = name; return name
+    if len(STORES) == 1: _cur.name = next(iter(STORES)); return _cur.name      # one store: scope stays a filter
+    if not STORES: raise ApiError(503, 'INDEX_UNAVAILABLE', 'no project store yet: run agentmem update')
+    if name: raise bad(f'unknown scope {name!r}; projects: {sorted(STORES)}')
+    raise bad(f'scope is required when the server holds several projects: one of {sorted(STORES)}')
+
+def current():
+    name = getattr(_cur, 'name', None)
+    if name not in STORES: select(None); name = _cur.name
+    return STORES[name]
+
+_where = {}
+def locate(session_id):
+    """pick the store that holds this session (episode / session lookups by id)"""
+    if len(STORES) <= 1 or not session_id: return select(None)
+    if session_id not in _where:
+        for name, st in STORES.items():
+            con = sqlite3.connect(st['db'])
+            try: hit = con.execute('SELECT 1 FROM sessions WHERE session_id=?', (session_id,)).fetchone()
+            finally: con.close()
+            if hit: _where[session_id] = name; break
+    if session_id not in _where: raise ApiError(404, 'NOT_FOUND', f'session {session_id} not found in any project')
+    return select(_where[session_id])
 DENSE_K = 50                     # dense candidates per search, fused with the BM25 list by RRF
 _log_lock = threading.Lock()
 
@@ -115,6 +155,7 @@ def search(body):
     limit = int_of(body.get('limit'), 'limit', 1, 50, 5)
     f = body.get('filters') or {}
     if not isinstance(f, dict): raise bad('filters must be an object')
+    select(body.get('scope') or f.get('repo_id'))
     for k in ('episode_ids', 'exclude_ids'):
         if len(f.get(k) or []) > 1000: raise bad(f'{k}: at most 1000 ids')
     try: offset = S.dec_cursor(body.get('cursor'))
@@ -213,12 +254,13 @@ def answer(body):
     Partial matches are not answers: they come back in partial_candidates (status partial_only when nothing else)."""
     t0 = time.time()
     if not isinstance(body, dict) or not isinstance(body.get('query'), str) or not body['query'].strip(): raise bad('query (non-empty string) is required')
-    if not CFG['ddb']: raise ApiError(503, 'INDEX_UNAVAILABLE', 'no decision store yet: run agentmem update')
     if not CFG['llm']: raise ApiError(503, 'INDEX_UNAVAILABLE', 'answering needs the LLM (server started with --no-llm); use /v1/search')
     purpose = body.get('purpose'); scope = body.get('scope'); repo = body.get('repo_id')
     for k, v in (('purpose', purpose), ('scope', scope), ('repo_id', repo)):
         if v is not None and not isinstance(v, str): raise bad(f'{k} must be a string')
-    if repo and not scope: scope = repo.rstrip('/').split('/')[-1]          # decision scope = repository name
+    if repo and not scope: scope = repo if repo in STORES else repo.rstrip('/').split('/')[-1]     # decision scope = project name
+    select(scope)
+    if not CFG['ddb']: raise ApiError(503, 'INDEX_UNAVAILABLE', 'no decision store yet: run agentmem update')
     k = int_of(body.get('k'), 'k', 1, 10, 5)
     from . import answer as Q
     from .llm import BudgetExceeded, SPENT
@@ -270,11 +312,13 @@ def document_pack(body):
     n = int_of(body.get('max_items'), 'max_items', 1, 5, 2)
     cond = body.get('cond', 'IR')
     if cond not in ('IR', 'I0'): raise bad('cond must be IR | I0')
+    if scope or not ids: select(scope)
+    else: locate(ids[0].rsplit('#', 1)[0])
     if (CFG['ddb'] or body.get('generate')) and not CFG['llm']:
         raise ApiError(503, 'INDEX_UNAVAILABLE', 'the document pack sorts decisions into sections with the LLM (server started with --no-llm)')
     if ids is None:
         f = {k: v for k, v in (('repo_id', scope), ('files', files)) if v}
-        ids = [h['episode']['episode_id'] for h in search({'query': body['feature'], 'category_mode': 'ignore', 'limit': n, 'filters': f,
+        ids = [h['episode']['episode_id'] for h in search({'query': body['feature'], 'scope': scope, 'category_mode': 'ignore', 'limit': n, 'filters': f,
                                                             'detail': ['L1'], 'caller': body.get('caller')})[1]['results']]
         if not ids: raise ApiError(404, 'NOT_FOUND', 'no episode matches this feature (try episode_ids, scope or files)')
     con, dcon = cons()
@@ -303,6 +347,7 @@ def list_episodes(q):
     g = lambda k: q.get(k, [None])[0]
     f = {k: g(k) for k in ('project_path', 'repo_id', 'time_from', 'time_to')}
     if g('agent'): f['agents'] = [g('agent')]
+    select(g('scope') or g('repo_id'))
     detail = detail_of(g('detail'))
     l3_limit = int_of(g('l3_limit'), 'l3_limit', 1)
     limit = int_of(g('limit'), 'limit', 1, 500, 100)
@@ -324,6 +369,7 @@ def get_episode(eid, q):
     g = lambda k: q.get(k, [None])[0]
     detail = detail_of(g('detail'))
     off = int_of(g('l3_offset'), 'l3_offset', 0, None, 0); lim = int_of(g('l3_limit'), 'l3_limit', 1, 500, 50)
+    locate(eid.rsplit('#', 1)[0])
     con, dcon = cons()
     try:
         e = S.episode(con, eid, detail, off, lim, dcon)
@@ -333,6 +379,7 @@ def get_episode(eid, q):
         con.close(); dcon and dcon.close()
 
 def get_session(sid):
+    locate(sid)
     con, _ = cons()
     try:
         r = con.execute('SELECT session_id, agent, repo_id, transcript_path, t_start, t_end, episodes, compactions, model_changes FROM sessions WHERE session_id=?', (sid,)).fetchone()
@@ -390,23 +437,27 @@ class H(BaseHTTPRequestHandler):
         self.send(200, out)
 
 def setup(cfg, llm_on=True, dense_on=True, log=True):
-    """open the stores and (optionally) the dense indexes; shared by the HTTP server and the MCP stdio server"""
-    ddb = cfg.p('decisions.db')
-    CFG.update(cfg=cfg, db=cfg.p('episodes.db'), ddb=ddb if os.path.exists(ddb) else None, llm=llm_on,
-               log=cfg.p('query_log.jsonl') if (log and cfg['server']['log']) else None)
-    S.connect(CFG['db']).close()
+    """open every project store and (optionally) its dense indexes; shared by the HTTP server and the MCP stdio server"""
+    if cfg.legacy_single():
+        raise SystemExit(f'{cfg.root()} holds a single-folder store: run `agentmem split`, or set [data] layout = "single"')
+    dict.update(CFG, cfg=cfg, llm=llm_on, log=cfg.root('query_log.jsonl') if (log and cfg['server']['log']) else None)
+    STORES.clear(); _where.clear(); _cur.name = None
     from .config import setup_dense
     D = setup_dense(cfg) if dense_on else None
     if D is None: print('dense retrieval off (BM25 only)', flush=True)
-    else:
-        con, dcon = cons()
-        CFG['ep_idx'] = D.Index(cfg.p('dense.pt'), 'episodes').sync(D.episode_rows(con))
-        if dcon: CFG['dec_idx'] = D.Index(cfg.p('dense.pt'), 'decisions').sync(D.decision_rows(dcon))
-        con.close(); dcon and dcon.close()
+    for name, pc in cfg.stores().items():
+        ddb = pc.p('decisions.db')
+        st = STORES[name] = {'db': pc.p('episodes.db'), 'ddb': ddb if os.path.exists(ddb) else None, 'ep_idx': None, 'dec_idx': None}
+        S.connect(st['db']).close()
+        if D is not None:
+            con = sqlite3.connect(st['db']); dcon = sqlite3.connect(st['ddb']) if st['ddb'] else None
+            st['ep_idx'] = D.Index(pc.p('dense.pt'), 'episodes').sync(D.episode_rows(con))
+            if dcon: st['dec_idx'] = D.Index(pc.p('dense.pt'), 'decisions').sync(D.decision_rows(dcon))
+            con.close(); dcon and dcon.close()
 
 def serve(cfg, host=None, port=None, llm_on=True, dense_on=True, log=True):
     host = host or cfg['server']['host']; port = port or cfg['server']['port']
     setup(cfg, llm_on, dense_on, log)
-    print(f'listening on http://{host}:{port}  data={cfg["data"]["dir"]}  llm={llm_on}  dense={CFG["ep_idx"] is not None}  '
-          f'log={CFG["log"]}', flush=True)
+    print(f'listening on http://{host}:{port}  data={cfg.root()}  projects={sorted(STORES) if cfg.per_project else "(single)"}  '
+          f'llm={llm_on}  dense={any(st["ep_idx"] is not None for st in STORES.values())}  log={CFG["log"]}', flush=True)
     ThreadingHTTPServer((host, port), H).serve_forever()

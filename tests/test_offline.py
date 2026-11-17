@@ -9,6 +9,7 @@ A, B = 'aaaaaaaa-0000-4000-8000-000000000001', 'bbbbbbbb-0000-4000-8000-00000000
 CONF = f'''
 [data]
 dir = "data"
+layout = "single"
 [[sources]]
 path = "{FIX}/claude"
 glob = "**/*.jsonl"
