@@ -14,6 +14,7 @@ tools (all read-only; names use [a-z_] because Claude-based clients reject dots 
   memory_search   episodes (one user request + the agent's work) by natural language, BM25 + dense
   memory_episode  one episode with L1 / L2 (code) / L3 (tool calls)
   memory_file     decisions linked to a file (edited in the decision's episode, or named)
+  memory_doc_pack handoff-document material per section of the team template T3 (docs/DOCUMENT.md)          LLM
   memory_status   what the store holds and when it was last updated
 Results: structuredContent, plus the same JSON as content[0].text. Bad arguments / unavailable features ->
 isError: true with structuredContent.error {code, message}.
@@ -66,6 +67,22 @@ TOOLS = [
          'question': {**_STR, 'description': 'optional: order the decisions by relevance to this'},
          'limit': {'type': 'integer', 'minimum': 1, 'maximum': 50}}},
      'annotations': _RO},
+    {'name': 'memory_doc_pack', 'title': 'Handoff document material (T3)',
+     'description': "Material for a handoff document about one feature, per section of the team's T3 template (기능 요약, 사용자 관점의 "
+                    '동작, 내부 처리 흐름, 핵심 코드와 위치, 변경 및 검증, 주의사항과 미확인 정보 + optional API 및 데이터 계약, 설계 의도, 후속 작업). '
+                    'Every fact has a source (세션 xxxxxxxx #n or file:Lstart-Lend) and verified / stale flags. It does not include source code: '
+                    'read the files under 핵심 코드와 위치 yourself. With render=true also returns prompt_block, the text to append to the '
+                    'T3 prompt; with generate=true the server writes the document itself.',
+     'inputSchema': {'type': 'object', 'additionalProperties': False, 'required': ['feature'], 'properties': {
+         'feature': {**_STR, 'description': 'feature name, e.g. "충돌 감지·해결"'},
+         'purpose': {**_STR, 'description': 'handoff situation: who takes over and what they must understand'},
+         'scope': {**_STR, 'description': 'project name'},
+         'files': {'type': 'array', 'items': _STR, 'description': 'files of the feature (narrows episodes and linked decisions)'},
+         'episode_ids': {'type': 'array', 'items': _STR, 'maxItems': 10, 'description': 'use these episodes instead of searching'},
+         'max_items': {'type': 'integer', 'minimum': 1, 'maximum': 5, 'description': 'episodes taken from the search (default 2)'},
+         'render': {'type': 'boolean'}, 'generate': {'type': 'boolean'},
+         'source': {**_STR, 'description': 'generate only: numbered SOURCE text; default = the recorded diffs'}}},
+     'annotations': _RO},
     {'name': 'memory_status', 'title': 'Memory status',
      'description': 'Projects (scopes) and decision counts, episode counts, open conflicts, last update.',
      'inputSchema': {'type': 'object', 'additionalProperties': False, 'properties': {}},
@@ -110,6 +127,8 @@ def call_tool(cfg, name, args):
             rows = Q.by_file(con, args['file'].strip(), args.get('question'), limit=int(args.get('limit') or 20))
             return {'file': args['file'], 'decisions': [dict(r, why=Q.why_block(con, r['id'])['spec_line']) for r in rows]}
         finally: con.close()
+    if name == 'memory_doc_pack':
+        return _api(SV.document_pack, dict(args, caller='mcp'))
     if name == 'memory_status':
         from .pipeline import status
         return status(cfg)

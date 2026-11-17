@@ -115,7 +115,7 @@ class Transports(unittest.TestCase):
             req = urllib.request.Request('http://127.0.0.1:18766/mcp', json.dumps(body).encode(), {'Content-Type': 'application/json'})
             with urllib.request.urlopen(req) as r: return r.status, r.read()
         s, b = post({'jsonrpc': '2.0', 'id': 7, 'method': 'tools/list', 'params': META})
-        self.assertEqual((s, len(json.loads(b)['result']['tools'])), (200, 5))
+        self.assertEqual((s, len(json.loads(b)['result']['tools'])), (200, 6))
         self.assertEqual(post({'jsonrpc': '2.0', 'method': 'notifications/initialized'}), (202, b''))
 
 if __name__ == '__main__':

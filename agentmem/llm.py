@@ -151,8 +151,8 @@ def _set_aside(label, why):
         if label not in _KEYS['dead']:
             _KEYS['dead'].add(label); print(f'[llm] API key {label} set aside: {why}; trying the next key', flush=True)
 
-def llm(prompt, step, timeout=600, retries=4, model=None):
-    """-> (parsed JSON object, cost). Raises LLMError after retries (a failed call never looks like an empty result,
+def llm(prompt, step, timeout=600, retries=4, model=None, text=False):
+    """-> (parsed JSON object, cost); text=True -> (reply text, cost) for free-form output (handoff documents). Raises LLMError after retries (a failed call never looks like an empty result,
     so watermarks never move past unprocessed messages) and BudgetExceeded once the process budget is used up."""
     model = CFG['force_model'] or model or CFG['model']; last = ''; attempt = -1
     while attempt + 1 < retries:
@@ -169,6 +169,9 @@ def llm(prompt, step, timeout=600, retries=4, model=None):
             if time.time() < _LIMIT_DEADLINE[0]:
                 print(f'[llm] usage limit, waiting 15 min: {err[:80]}', flush=True); time.sleep(900); attempt -= 1; continue
         if err: last = err; time.sleep(20 * (attempt + 1)); continue
+        if text:
+            if txt.strip(): return txt.strip(), cost
+            last = 'empty reply'; continue
         m = re.search(r'\{[\s\S]*\}', txt)
         try: return (json.loads(m.group(0)) if m else {}), cost
         except json.JSONDecodeError: last = 'unparseable JSON: ' + txt[:200]

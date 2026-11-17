@@ -134,6 +134,30 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CategoryAssignment' }
+  /v1/document_pack:
+    post:
+      operationId: documentPack
+      summary: 'Handoff-document material per section of the team template T3 (docs/DOCUMENT.md)'
+      description: |
+        Episodes: episode_ids, else the top max_items search hits for the feature (inside scope / files); the earliest is
+        the work itself, later ones are follow-ups. Decisions of those sessions + decisions strongly linked to the changed
+        files are sorted into sections by the LLM. Source code is not included. render=true adds prompt_block (the text
+        that replaces the I2 memo in the T3 prompt); generate=true writes the document (cond IR | I0).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DocumentPackRequest' }
+      responses:
+        '200':
+          description: Document pack (and the document when generate=true)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DocumentPackResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
   /v1/categories:
     get:
       operationId: listCategories
@@ -262,6 +286,71 @@ components:
         repo_id: { type: string, description: 'owner/name; its last part is used as scope when scope is absent' }
         k: { type: integer, minimum: 1, maximum: 10, default: 5, description: Candidates shown to the answerer }
         caller: { type: string, description: Only written to the query log }
+        want:
+          type: object
+          description: 'template "doc_t3" adds document_pack for the answered decision''s episode'
+          properties:
+            template: { type: string, enum: [doc_t3] }
+            feature: { type: string, description: 'feature name for the pack (default: the query)' }
+            files: { type: array, items: { type: string } }
+            max_items: { type: integer, minimum: 1, maximum: 5 }
+    DocumentPackRequest:
+      type: object
+      required: [feature]
+      properties:
+        feature: { type: string, description: 'feature name, e.g. "충돌 감지·해결"' }
+        purpose: { type: string, description: handoff situation }
+        scope: { type: string }
+        files: { type: array, items: { type: string } }
+        episode_ids: { type: array, items: { type: string }, minItems: 1, maxItems: 10 }
+        max_items: { type: integer, minimum: 1, maximum: 5, default: 2 }
+        render: { type: boolean }
+        generate: { type: boolean }
+        cond: { type: string, enum: [IR, I0], default: IR }
+        source: { type: string, description: 'generate only: numbered SOURCE text; default = recorded diffs' }
+        caller: { type: string }
+    PackFact:
+      type: object
+      required: [text, kind, source, verified]
+      properties:
+        text: { type: string }
+        kind: { type: string, description: 'user_request | episode_summary | decision | design_intent | superseded | competing | code_location | change | check | failed_attempt | unverified_claim | no_check | no_test | interrupt | follow_up_report | follow_up_episode' }
+        source: { type: object, description: '{session, seq} | {file, lines} | {decisions} | {}' }
+        ts: { type: [string, 'null'] }
+        verified: { type: boolean, description: 'false: LLM summary, competing decisions, unverified claims' }
+        stale: { type: boolean, description: 'true: replaced by a later decision, not the current behaviour' }
+    DocumentPack:
+      type: object
+      required: [template, feature, sections, missing_required, episodes]
+      properties:
+        template: { type: string, enum: [T3] }
+        feature: { type: string }
+        purpose: { type: string }
+        project_root: { type: string }
+        episodes: { type: array, items: { type: string } }
+        sections:
+          type: array
+          items:
+            type: object
+            required: [title, required, facts]
+            properties:
+              title: { type: string }
+              required: { type: boolean }
+              empty: { type: boolean }
+              facts: { type: array, items: { $ref: '#/components/schemas/PackFact' } }
+        missing_required: { type: array, items: { type: string }, description: 'required sections with no material -> "확인되지 않음"' }
+        notes: { type: array, items: { type: string } }
+    DocumentPackResponse:
+      type: object
+      required: [api_version, request_id, pack]
+      properties:
+        api_version: { type: string }
+        request_id: { type: string }
+        pack: { $ref: '#/components/schemas/DocumentPack' }
+        prompt_block: { type: string }
+        document: { type: string, description: 'generate=true: the Markdown document' }
+        source_used: { type: string, enum: [given, recorded_diffs] }
+        usage: { type: object }
     Decision:
       type: object
       required: [id, text, decided_at, why, chain, evidence]

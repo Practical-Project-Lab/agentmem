@@ -1,7 +1,7 @@
 """REST server: episode search and decision answers over the two stores (standard library + optional dense).
 
 started by `agentmem serve` (see cli.py). Endpoints: POST /v1/search, POST /v1/answer, GET /v1/episodes,
-GET /v1/episodes/{id}, GET /v1/sessions/{id}, POST /v1/classify, GET /v1/categories (spec: openapi.yaml, docs/API.md),
+GET /v1/episodes/{id}, GET /v1/sessions/{id}, POST /v1/classify, POST /v1/document_pack, GET /v1/categories (spec: openapi.yaml, docs/API.md),
 POST /mcp (MCP tools, agentmem/mcp.py, docs/MCP.md).
 Binds to 127.0.0.1 by default: episodes contain raw transcript content (tool inputs and outputs).
 """
@@ -243,10 +243,60 @@ def answer(body):
                'trace': res['trace'],
                'retriever': 'hybrid_rerank (bm25 + bge-m3 + bge-reranker-v2-m3)' if CFG['dec_idx'] else 'bm25',
                'usage': {'latency_ms': int(1000 * (time.time() - t0)), 'llm_cost_usd': round(SPENT[0] - spent0, 6)}}
+        want = body.get('want') or {}
+        if not isinstance(want, dict): raise bad('want must be an object')
+        if want.get('template') not in (None, 'doc_t3'): raise bad('want.template must be "doc_t3"')
+        if want.get('template') == 'doc_t3':             # handoff document material for the answered work (docs/DOCUMENT.md)
+            ep = ans and (ans.get('evidence') or {}).get('episode_id')
+            out['document_pack'] = document_pack({'feature': want.get('feature') or body['query'], 'purpose': purpose, 'scope': scope,
+                                                  'files': want.get('files'), 'episode_ids': [ep] if ep else None,
+                                                  'max_items': want.get('max_items'), 'caller': body.get('caller')})[1]
         log_query({'request_id': out['request_id'], 'endpoint': 'answer', 'caller': body.get('caller'), 'query': body['query'],
                    'purpose': purpose, 'scope': scope, 'status': out['status'], 'answer': ans and ans['id'],
                    'alternatives': [x['id'] for x in out['alternatives']], 'partial_candidates': [x['id'] for x in out['partial_candidates']],
                    'candidates': [c['id'] for c in out['candidates']], 'trace': res['trace'], 'latency_ms': out['usage']['latency_ms']})
+        return 200, out
+    finally:
+        con.close(); dcon and dcon.close()
+
+def document_pack(body):
+    """T3 handoff-document material (agentmem/docpack.py). Episodes: episode_ids, else the top max_items search hits for
+    the feature (inside scope / files). generate=true also writes the document with the team's T3 prompt (needs the LLM)."""
+    from . import docpack as DP
+    from .llm import BudgetExceeded, SPENT
+    t0 = time.time()
+    if not isinstance(body, dict) or not isinstance(body.get('feature'), str) or not body['feature'].strip(): raise bad('feature (non-empty string) is required')
+    purpose = body.get('purpose') or ''; scope = body.get('scope'); files = body.get('files') or []; ids = body.get('episode_ids')
+    if not isinstance(files, list) or not all(isinstance(x, str) for x in files): raise bad('files must be a list of strings')
+    if ids is not None and (not isinstance(ids, list) or not all(isinstance(x, str) for x in ids) or not 1 <= len(ids) <= 10): raise bad('episode_ids: 1..10 strings')
+    n = int_of(body.get('max_items'), 'max_items', 1, 5, 2)
+    cond = body.get('cond', 'IR')
+    if cond not in ('IR', 'I0'): raise bad('cond must be IR | I0')
+    if (CFG['ddb'] or body.get('generate')) and not CFG['llm']:
+        raise ApiError(503, 'INDEX_UNAVAILABLE', 'the document pack sorts decisions into sections with the LLM (server started with --no-llm)')
+    if ids is None:
+        f = {k: v for k, v in (('repo_id', scope), ('files', files)) if v}
+        ids = [h['episode']['episode_id'] for h in search({'query': body['feature'], 'category_mode': 'ignore', 'limit': n, 'filters': f,
+                                                            'detail': ['L1'], 'caller': body.get('caller')})[1]['results']]
+        if not ids: raise ApiError(404, 'NOT_FOUND', 'no episode matches this feature (try episode_ids, scope or files)')
+    con, dcon = cons()
+    try:
+        eps = [S.episode(con, i, ('L1', 'L2')) for i in ids]
+        if None in eps: raise ApiError(404, 'NOT_FOUND', f'episode {ids[eps.index(None)]} not found')
+        spent0 = SPENT[0]
+        try:
+            pack = DP.build(dcon, eps, body['feature'], purpose, files, scope)
+            out = {'api_version': API_VERSION, 'request_id': uuid.uuid4().hex, 'pack': pack}
+            if body.get('render'): out['prompt_block'] = DP.render(pack)
+            if body.get('generate'):
+                src = body.get('source')
+                if src is not None and not isinstance(src, str): raise bad('source must be a string (numbered SOURCE text)')
+                out['document'], _ = DP.generate(pack, src or DP.source_block(eps, pack['project_root']), cond)
+                out['source_used'] = 'given' if src else 'recorded_diffs'
+        except BudgetExceeded as e: raise ApiError(429, 'BUDGET_EXCEEDED', str(e))
+        out['usage'] = {'latency_ms': int(1000 * (time.time() - t0)), 'llm_cost_usd': round(SPENT[0] - spent0, 6)}
+        log_query({'request_id': out['request_id'], 'endpoint': 'document_pack', 'caller': body.get('caller'), 'query': body['feature'],
+                   'purpose': purpose, 'scope': scope, 'episodes': ids, 'generate': bool(body.get('generate')), 'latency_ms': out['usage']['latency_ms']})
         return 200, out
     finally:
         con.close(); dcon and dcon.close()
@@ -326,6 +376,7 @@ class H(BaseHTTPRequestHandler):
         if path == '/v1/search': return self.run(lambda: search(self.body()))
         if path == '/v1/answer': return self.run(lambda: answer(self.body()))
         if path == '/v1/classify': return self.run(lambda: classify_ep(self.body()))
+        if path == '/v1/document_pack': return self.run(lambda: document_pack(self.body()))
         if path == '/mcp': return self.mcp()
         self.send(404, {'error': {'code': 'NOT_FOUND', 'message': path, 'retryable': False}})
 
