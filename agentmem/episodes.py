@@ -8,6 +8,9 @@ LLM fields (Haiku, one call per batch): L1 summary, category (fixed list).
 transcript formats (auto-detected):
   claude-code : ~/.claude/projects/<dir>/<session>.jsonl  (also SWE-chat transcripts)
   omp         : ~/.omp/agent/sessions/**.jsonl            (entries: session / message / compaction / model_change)
+  pi          : ~/.pi/agent/sessions/--<cwd>--/*.jsonl    (badlogic/pi-mono; omp's parent format, entries form an id/parentId
+                tree: only the active branch is read; model_change = {provider, modelId}; `bashExecution` / `custom`
+                messages are not user instructions)
 
 usage: .venv/bin/python episodes.py RAW.jsonl [--repo owner/name] [--llm] [--with-session] > episodes.json
   default output : [Episode, ...]
@@ -28,7 +31,8 @@ REPLY_TAIL = 4000        # final_reply keeps the END of a long reply (the conclu
 SYNTHETIC_PREFIXES = (
     '<command-', '<local-command', '<task-notification>', '<system-reminder>', 'Caveat:',
     'This session is being continued from a previous conversation',   # compaction resume summary
-    '[Request interrupted')
+    '[Request interrupted',
+    '<teammate-message')     # Claude Code agent team: a message from a peer agent, not the user (rag_db #12)
 
 LANG = {'.cs': 'c_sharp', '.py': 'python', '.ts': 'typescript', '.tsx': 'tsx', '.js': 'typescript', '.jsx': 'tsx'}
 def unified(patch):
@@ -74,14 +78,23 @@ def is_real_prompt(d):
     return t
 
 def detect_format(raw_path):
+    """claude-code | omp | pi. pi: under ~/.pi/agent/, or a model_change with modelId, or a versioned session header whose
+    entries carry parentId (omp entries do not)."""
+    pi_path = '/.pi/agent/' in raw_path.replace(os.sep, '/')
+    sessionish = versioned = parent = False
     with open(raw_path, encoding='utf-8', errors='replace') as fh:
         for i, line in enumerate(fh):
             if i > 50: break
             try: d = json.loads(line)
             except Exception: continue
+            if not isinstance(d, dict): continue
+            if d.get('type') == 'model_change' and 'modelId' in d: return 'pi'
+            if d.get('type') == 'session' and 'version' in d: versioned = True
+            if 'parentId' in d: parent = True
             if d.get('type') in ('session', 'model_change', 'compaction') or (d.get('type') == 'message' and isinstance(d.get('message'), dict) and 'role' in d['message']):
-                return 'omp'
-            if d.get('type') in ('user', 'assistant', 'summary', 'system', 'file-history-snapshot'): return 'claude-code'
+                sessionish = True
+            elif not sessionish and d.get('type') in ('user', 'assistant', 'summary', 'system', 'file-history-snapshot'): return 'claude-code'
+    if sessionish: return 'pi' if pi_path or (versioned and parent) else 'omp'
     return 'claude-code'
 
 def _new_episode(sid, n, prompt, ts, seq, model, steering=False):
@@ -164,13 +177,40 @@ def build_claude_code(lines, sid):
                 _check(cur, useq, ts, str(inp.get('command', '')), out, is_err)
     return eps, {'compactions': compactions, 'model_changes': model_changes}
 
+def active_branch(lines):
+    """pi: entries form a tree (id / parentId); /tree and /fork leave abandoned branches in the file. Keep the branch from
+    the root to the last entry, as pi itself rebuilds the context. Entries without an id (the session header) are kept."""
+    by_id = {d['id']: d for d in lines if d.get('id')}
+    last = next((d for d in reversed(lines) if d.get('id')), None)
+    if last is None or not any('parentId' in d for d in lines): return lines
+    keep = set()
+    while last is not None and id(last) not in keep: keep.add(id(last)); last = by_id.get(last.get('parentId'))
+    return [d for d in lines if d.get('type') == 'session' or not d.get('id') or id(d) in keep]
+
+def pi_to_omp(lines):
+    """pi entries -> the omp shape build_omp reads: active branch only, model as provider/modelId, a model change
+    recorded when an assistant message names a different model"""
+    out, model = [], None
+    for d in active_branch(lines):
+        if d.get('type') == 'model_change':
+            model = '/'.join(x for x in (d.get('provider'), d.get('modelId') or d.get('model')) if x)
+            out.append(dict(d, model=model)); continue
+        m = d.get('message')
+        if d.get('type') == 'message' and isinstance(m, dict) and m.get('role') == 'assistant' and m.get('model'):
+            mm = '/'.join(x for x in (m.get('provider'), m['model']) if x)
+            if mm != model: model = mm; out.append({'type': 'model_change', 'timestamp': d.get('timestamp'), 'model': mm})
+        out.append(d)
+    return out
+
 def build_omp(lines, sid):
     """omp session JSONL. Format follows handoff sources/omp.py: toolCall / toolResult linked by id;
-    compaction and model_change are separate entries; a user message with `steering` is input injected mid-task."""
-    eps, cur, pending, model, compactions, model_changes = [], None, {}, None, [], []
+    compaction and model_change are separate entries; a user message with `steering` is input injected mid-task.
+    The working directory is recorded once, in the session header (rag_db #13). Roles other than user / assistant /
+    toolResult (pi: bashExecution, custom) are skipped."""
+    eps, cur, pending, model, compactions, model_changes, cwd = [], None, {}, None, [], [], None
     for seq, d in enumerate(lines):
         kind, ts = d.get('type'), d.get('timestamp')
-        if kind == 'session': sid = d.get('id', sid); continue
+        if kind == 'session': sid = d.get('id', sid); cwd = d.get('cwd') or cwd; continue
         if kind == 'compaction':
             compactions.append(ts)
             if cur: cur['compactions'].append(ts)
@@ -184,7 +224,7 @@ def build_omp(lines, sid):
             text = _text_blocks(msg.get('content')).strip()
             if not text or text.startswith(SYNTHETIC_PREFIXES): continue
             cur = _new_episode(sid, len(eps) + 1, text, ts, seq, model, steering=bool(msg.get('steering'))); eps.append(cur)
-            if d.get('cwd'): cur['cwd'][d['cwd']] += 1
+            if d.get('cwd') or cwd: cur['cwd'][d.get('cwd') or cwd] += 1
             continue
         if cur is None: continue
         if ts: cur['ts'][1] = ts
@@ -238,9 +278,9 @@ def build(raw_path, repo=None, with_session=False):
         except Exception: continue
     agent = detect_format(raw_path)
     sid = next((d.get('sessionId') for d in lines if d.get('sessionId')), os.path.splitext(os.path.basename(raw_path))[0])
-    if agent == 'omp':
+    if agent in ('omp', 'pi'):
         sid = os.path.splitext(os.path.basename(raw_path))[0].split('_', 1)[-1]
-        eps, meta = build_omp(lines, sid); sid = meta.pop('session_id')
+        eps, meta = build_omp(pi_to_omp(lines) if agent == 'pi' else lines, sid); sid = meta.pop('session_id')
     else:
         eps, meta = build_claude_code(lines, sid)
     out = [to_episode(e, agent, repo, raw_path) for e in eps]
