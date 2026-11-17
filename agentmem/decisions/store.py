@@ -61,7 +61,8 @@ def scope_for(cfg, t):
     if cfg['scope']['fallback'] == 'llm' and t['messages']: return vote_scope(cfg, t['messages']), 'llm'
     return T.fallback_scope(cfg, t['cwd']), cfg['scope']['fallback']
 
-def ingest(con, cfg, files, log=print):
+def ingest(con, cfg, files, log=print, scope_of=None):
+    """scope_of(path) -> project already decided by the router (per-project layout); else scope_for() here"""
     st = dict(new=0, changed=0, unchanged=0, empty=0, messages_added=0, scope_by={})
     for f in files:
         raw = open(f, 'rb').read(); h = hashlib.sha256(raw).hexdigest()
@@ -70,6 +71,7 @@ def ingest(con, cfg, files, log=print):
         if not msgs: st['empty'] += 1; continue
         row = con.execute('SELECT project, extracted_upto FROM sessions WHERE session_id=?', (sid,)).fetchone()
         if row: scope, how = row[0], 'kept'
+        elif scope_of and scope_of(f): scope, how = scope_of(f), 'routed'
         else: scope, how = scope_for(cfg, t)
         st['scope_by'][how] = st['scope_by'].get(how, 0) + 1
         st['changed' if row else 'new'] += 1

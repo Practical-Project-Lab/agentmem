@@ -7,7 +7,7 @@ class Conflicts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(); cls.path, cls.cfg = build(cls.tmp)
-        con = sqlite3.connect(cls.cfg.p('decisions.db'))
+        con = sqlite3.connect(cls.cfg.for_project('todoapp').p('decisions.db'))
         for did, text in (('D-002', '저장소는 SQLite를 유지한다.'), ('D-0010', '저장소는 MySQL로 한다.')):
             con.execute("""INSERT INTO decisions(decision_id,session_id,decision,quote,msg_seq,decided_at,status,scope,step)
                            VALUES (?,?,?,?,0,'2026-03-11T00:00:00Z','active','todoapp',1)""", (did, B, text, text))

@@ -24,8 +24,8 @@ META = {'_meta': {M.META_VERSION: M.PROTOCOL_VERSION}}
 
 def build(tmp):
     p = os.path.join(tmp, 'agentmem.toml'); open(p, 'w').write(CONF)
-    cfg = C.load(p); L.configure(data_dir=cfg['data']['dir'])
-    files = T.find(cfg); con = DS.connect(cfg.p('decisions.db')); econ = ES.connect(cfg.p('episodes.db'))
+    cfg = C.load(p); L.configure(data_dir=cfg['data']['dir']); pc = cfg.for_project('todoapp')     # data/todoapp/
+    files = T.find(cfg); con = DS.connect(pc.p('decisions.db')); econ = ES.connect(pc.p('episodes.db'))
     DS.ingest(con, cfg, files, log=lambda *a: None)
     ES.ingest(econ, files, dict(con.execute('SELECT raw_path, project FROM sessions')).get, log=lambda *a: None)
     at = con.execute('SELECT ts FROM messages WHERE session_id=? AND seq=0', (B,)).fetchone()[0]
