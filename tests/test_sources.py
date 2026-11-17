@@ -24,7 +24,8 @@ class Incremental(unittest.TestCase):
     def tearDown(self): shutil.rmtree(self.tmp)
 
     def counts(self):
-        e = sqlite3.connect(self.cfg.p('episodes.db')); d = sqlite3.connect(self.cfg.p('decisions.db'))
+        pc = self.cfg.for_project('todoapp')                                                          # data/todoapp/
+        e = sqlite3.connect(pc.p('episodes.db')); d = sqlite3.connect(pc.p('decisions.db'))
         return (e.execute('SELECT count(*) FROM sessions').fetchone()[0], e.execute('SELECT count(*) FROM episodes').fetchone()[0],
                 d.execute('SELECT count(*) FROM messages').fetchone()[0])
 
@@ -47,7 +48,7 @@ class Incremental(unittest.TestCase):
         self.assertEqual(P.plan(self.cfg)['new_or_changed'], 1)
         P.update(self.cfg, NO_LLM, log=lambda *a: None); s2, e2, m2 = self.counts()
         self.assertEqual((s2, e2, m2), (2, e1 + 1, m1 + 2))                                         # no duplicates
-        reqs = [r for (r,) in sqlite3.connect(self.cfg.p('episodes.db')).execute('SELECT request FROM episodes WHERE session_id=? ORDER BY n', (sid,))]
+        reqs = [r for (r,) in sqlite3.connect(self.cfg.for_project('todoapp').p('episodes.db')).execute('SELECT request FROM episodes WHERE session_id=? ORDER BY n', (sid,))]
         self.assertEqual(reqs, ['로그 레벨을 환경 변수로 바꾸자.', '기본값은 INFO로 해줘.'])
 
 class Parsers(unittest.TestCase):
