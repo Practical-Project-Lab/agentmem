@@ -125,6 +125,7 @@ api_cap_usd = 30.0                               # 모든 실행 누적 상한 (
 | `memory_search` | 과거 에피소드 검색 (BM25 + bge-m3) |
 | `memory_episode` | 에피소드 하나 펼쳐 보기 (L1 요약, L2 코드, L3 도구 호출) |
 | `memory_file` | 파일에 연결된 현재 결정 (수정 전에 확인) |
+| `memory_doc_pack` | 인수인계 문서용 T3 절별 자료 (아래 "인수인계 문서") |
 | `memory_status` | 프로젝트별 결정 수, 마지막 갱신 |
 
 두 가지 방식으로 붙일 수 있어요.
@@ -141,6 +142,17 @@ agentmem serve --port 8765        # → http://127.0.0.1:8765/mcp
 - 결과는 `structuredContent`에 담고, 같은 JSON을 `content[0].text`에도 넣어요. 인자가 잘못되면 `isError: true`예요.
 - stdio 모드에서는 로그를 stderr로만 보내요. stdout에는 JSON-RPC만 나가요.
 
+## 인수인계 문서 (팀 템플릿 T3)
+
+기능 하나를 새 담당자에게 넘길 때, 팀이 고른 **T3 적응형 혼합형** 템플릿의 절마다 과거 세션 자료를 출처와 함께 묶어 줘요(문서 팩). 문서를 직접 쓰게 할 수도 있어요.
+
+```bash
+agentmem doc "충돌 감지·해결" --purpose "새 담당자가 변경 내용과 남은 문제를 파악하도록" --scope monodreams
+agentmem doc "충돌 감지·해결" --purpose "..." --generate --source src/a.cs --out doc.md     # IR 조건 문서
+```
+
+REST `POST /v1/document_pack`, MCP `memory_doc_pack`, `/v1/answer`의 `want.template: "doc_t3"`로도 받을 수 있어요. 요청·응답과 팀 실험(I0 / I2 / IR) 대응은 [`docs/DOCUMENT.md`](docs/DOCUMENT.md)에 있어요.
+
 ## 비용과 시간 (참고)
 
 | 데이터 | 처리 | CLI 환산 비용 | 시간 |
@@ -148,6 +160,7 @@ agentmem serve --port 8765        # → http://127.0.0.1:8765/mcp
 | 합성 픽스처 3개 세션 | 전체 9단계 | 약 $0.01 | 약 2.5분 |
 | SWE-chat 405개 세션 (연구 프로토타입) | 결정 4,196개 추출·판정·보강 | 약 $15 (API) + CLI | 수 시간 |
 | 질문 1개 (`/v1/answer`) | 검색 + LLM 2~4번 | 약 $0.002 | 약 13초 (CLI) |
+| 인수인계 문서 1개 (`agentmem doc --generate`) | 결정 분류 + 문서 생성 | 약 $0.009 (Haiku) | 측정 안 함 |
 
 ## 데이터와 보안
 

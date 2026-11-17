@@ -103,7 +103,7 @@ L1 요약과 카테고리를 빼면 모두 **원본 transcript에서 기계적�
 - `INTERNAL`
 
 ## 7. MCP 도구
-같은 스키마를 MCP 도구로도 열어요(`agentmem mcp` stdio, `POST /mcp` HTTP). `memory_ask`(= `/v1/answer`), `memory_search`(= `/v1/search`), `memory_episode`(= `GET /v1/episodes/{id}`), `memory_file`, `memory_status`. 사용법은 README의 "MCP로 에이전트에 붙이기"에 있어요.
+같은 스키마를 MCP 도구로도 열어요(`agentmem mcp` stdio, `POST /mcp` HTTP). `memory_ask`(= `/v1/answer`), `memory_search`(= `/v1/search`), `memory_episode`(= `GET /v1/episodes/{id}`), `memory_file`, `memory_doc_pack`(= `POST /v1/document_pack`, [`DOCUMENT.md`](DOCUMENT.md)), `memory_status`. 사용법은 README의 "MCP로 에이전트에 붙이기"에 있어요.
 
 ## 8. 참조 서버 (`server.py`)
 표준 라이브러리만으로 돌아가요(`http.server` + SQLite FTS5). torch·sentence-transformers가 있으면 dense 검색이 켜져요. 저장소는 `store.py`가 만들어요.
