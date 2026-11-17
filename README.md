@@ -91,6 +91,30 @@ budget_usd = 10.0                             # 한 번 실행에서 이 금액�
 
 전체 항목과 기본값은 `agentmem init`이 만드는 파일에 주석으로 있어요.
 
+### Anthropic API로 돌리기
+
+`claude` CLI 없이 API 키로 모든 LLM 단계(추출·판정·보강·답변)를 돌릴 수 있어요. 서버에 올릴 때 이 방식을 써요.
+
+```bash
+pip install -e ".[api]"
+```
+
+```toml
+[llm]
+backend = "api"
+api_keys_file = "/etc/agentmem/anthropic_keys"   # 한 줄에 키 하나, 위에서부터 사용 (# 주석 가능)
+force_model = "claude-haiku-5-5"                 # 모든 단계를 이 모델로 고정 (선택)
+effort = "low"                                   # output_config.effort (선택, 없으면 모델 기본값)
+budget_usd = 10.0                                # 실행 한 번의 상한
+api_cap_usd = 30.0                               # 모든 실행 누적 상한 (data/api_ledger.jsonl)
+```
+
+- 키는 `api_keys_file` → `ANTHROPIC_API_KEY` → macOS Keychain `anthropic-api-key` → `ant auth login` 프로필 순서로 찾아요.
+- 키가 거부되거나(401/403) 크레딧·사용 한도가 다 되면 그 키를 빼고 다음 키로 넘어가요. 남은 키가 없으면 그 단계가 실패하고, 처리하던 워터마크는 움직이지 않아서 다음 실행이 이어서 해요.
+- 429·5xx·연결 오류는 SDK가 다시 시도해요(`max_retries`). 거절(`refusal`)과 잘못된 요청(400)은 다시 시도하지 않아요.
+- 비용 기록(`api_ledger.jsonl`)에는 키 대신 `file:2` 같은 이름만 남아요. 환경 변수 `AGENTMEM_BACKEND`, `AGENTMEM_API_KEYS_FILE`, `AGENTMEM_FORCE_MODEL`, `AGENTMEM_BUDGET_USD`, `AGENTMEM_API_CAP_USD`로 설정을 덮어쓸 수 있어요.
+- `agentmem llm-check`: 아주 짧은 호출 한 번으로 키·모델·비용 기록을 확인해요.
+
 ## 비용과 시간 (참고)
 
 | 데이터 | 처리 | CLI 환산 비용 | 시간 |

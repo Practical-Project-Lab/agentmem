@@ -4,6 +4,7 @@
   agentmem update [--plan] [--only STAGES] [--yes]
                                      one lifecycle run over new / changed transcripts (--plan: count only, no LLM)
   agentmem status                    store sizes, last run
+  agentmem llm-check                 one tiny call through the configured backend (keys, model, cost)
   agentmem ask "question" [--scope NAME] [--purpose TEXT] [--json]
   agentmem serve [--host H] [--port P] [--no-llm] [--no-dense] [--no-log]
 global: -c / --config PATH (default ./agentmem.toml)
@@ -34,11 +35,19 @@ dir = "data"                       # decisions.db, episodes.db, embedding cache,
 fallback = "cwd"                   # unmatched sessions: "cwd" (folder name) | "llm" (vote among projects) | "unknown"
 
 [llm]
-backend = "cli"                    # "cli" = claude -p (subscription; tools always disabled) | "api" = Anthropic API
+backend = "cli"                    # "cli" = claude -p (subscription; tools always disabled) | "api" = Anthropic API (pip install "agentmem[api]")
 model = "claude-haiku-5-5"         # extraction, judging, answering
 judge_model = "claude-sonnet-5-5"  # evaluation only
 budget_usd = 10.0                  # stop a run after this much (per process)
 api_cap_usd = 30.0                 # api backend: total across all runs (ledger in the data dir)
+# api backend only:
+# api_keys_file = "/etc/agentmem/anthropic_keys"   # one key per line, tried top to bottom; a key that is rejected or out of
+#                                                  # credit is set aside. Then $ANTHROPIC_API_KEY, the macOS Keychain item
+#                                                  # "anthropic-api-key", and finally `ant auth login`.
+# force_model = "claude-haiku-5-5"                 # every step uses this model
+# effort = "low"                                   # output_config.effort (model default when unset)
+# max_retries = 4                                  # SDK retries for 429 / 5xx / connection errors
+# timeout_s = 600
 
 [episodes]
 summaries = true                   # L1 summary + category per episode (LLM, batched)
@@ -59,7 +68,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('init')
     u = sub.add_parser('update'); u.add_argument('--plan', action='store_true'); u.add_argument('--only'); u.add_argument('--yes', '-y', action='store_true')
-    sub.add_parser('status')
+    sub.add_parser('status'); sub.add_parser('llm-check')
     k = sub.add_parser('ask'); k.add_argument('question'); k.add_argument('--scope'); k.add_argument('--purpose'); k.add_argument('--k', type=int, default=5)
     k.add_argument('--json', action='store_true'); k.add_argument('--no-dense', action='store_true')
     s = sub.add_parser('serve'); s.add_argument('--host'); s.add_argument('--port', type=int)
@@ -71,6 +80,17 @@ def main(argv=None):
         open(a.config, 'w').write(TEMPLATE); print(f'wrote {a.config}: add [[sources]] and [[projects]], then `agentmem update --plan`'); return
 
     cfg = C.load(a.config); C.setup_llm(cfg)
+    if a.cmd == 'llm-check':
+        from . import llm as L
+        t = __import__('time').time()
+        try: out, cost = L.llm('JSON만 출력: {"ok": true}', 'llm_check', timeout=60, retries=2)
+        except Exception as e: sys.exit(f'FAIL {type(e).__name__}: {e}')
+        info = {'backend': L.CFG['backend'], 'model': L.CFG['force_model'] or L.CFG['model'], 'reply': out, 'cost_usd': round(cost, 6),
+                'secs': round(__import__('time').time() - t, 1)}
+        if L.CFG['backend'] == 'api':
+            info.update(keys=[lab for lab, _ in L._keys()], set_aside=sorted(L._KEYS['dead']), ledger_total_usd=round(L.api_spent(), 4),
+                        api_cap_usd=L.CFG['api_cap'])
+        print(json.dumps(info, ensure_ascii=False, indent=1)); return
     if a.cmd == 'status':
         from .pipeline import status
         print(json.dumps(status(cfg), ensure_ascii=False, indent=1)); return
