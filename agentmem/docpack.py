@@ -9,7 +9,8 @@ T3 sections (required, in order) and where the material comes from:
   기능 요약                the user's request + episode L1 summary ([미확인]: LLM summary)
   사용자 관점의 동작        decisions classified as user-visible behaviour
   내부 처리 흐름            decisions classified as internal flow
-  핵심 코드와 위치          AST locations of changed code, one entry per file: file:Lstart-Lend, symbols, added/modified
+  핵심 코드와 위치          changed files, one entry per file: edits / writes and their outcomes (no line ranges: the generator
+                            reads the current file; recorded line numbers drift once later commits land)
   변경 및 검증              modifications (edit/write attempts and outcomes) + checks (build/test commands, passed/failed)
   주의사항과 미확인 정보      replaced (superseded) decisions, open competing decisions, failed attempts, follow-up reports,
                             "the summary claims a change but no edit was recorded", no build/test run, user interrupts
@@ -65,8 +66,7 @@ def build(dcon, episodes, feature, purpose='', files=None, scope=None):
     ids = []
     if dcon is not None:
         ids = [d for (d,) in dcon.execute(f"SELECT decision_id FROM decisions WHERE session_id IN ({','.join('?' * len(sids))}) ORDER BY decided_at", list(sids))]
-        touched = {a['file'].split('/')[-1].lower() for e in episodes for a in e['ast'] if a.get('file')}
-        touched |= {m['file'].split('/')[-1].lower() for e in episodes for m in e['modifications'] if m.get('file')}
+        touched = {m['file'].split('/')[-1].lower() for e in episodes for m in e['modifications'] if m.get('file')}
         touched |= {f.split('/')[-1].lower() for f in (files or [])}
         if touched and Q._has(dcon, 'decision_files'):
             ids += [d for (d,) in dcon.execute(f"""SELECT DISTINCT decision_id FROM decision_files WHERE basename IN ({','.join('?' * len(touched))})
@@ -99,17 +99,13 @@ def build(dcon, episodes, feature, purpose='', files=None, scope=None):
     # code locations, changes, checks
     for e in episodes:
         byfile = {}
-        for a in e['ast']:
-            if not a.get('parsed'): continue
-            f = byfile.setdefault(rel(a['file'], root), {'lo': a['line_range'][0], 'hi': a['line_range'][1], 'sym': [], 'change': set(), 'n': 0})
-            f['lo'] = min(f['lo'], a['line_range'][0]); f['hi'] = max(f['hi'], a['line_range'][1]); f['n'] += 1; f['change'].add(a['change'])
-            f['sym'] += [t for t in (a.get('touches') or []) if t not in f['sym']]
+        for m in e['modifications']:
+            if m['kind'] not in ('edit', 'write') or not m.get('file'): continue
+            f = byfile.setdefault(rel(m['file'], root), {'edit': 0, 'write': 0, 'ok': 0})
+            f[m['kind']] += 1; f['ok'] += m['outcome'] == 'applied'
         for path, f in byfile.items():
-            S['핵심 코드와 위치'].append(fact(f"{', '.join(f['sym']) or '(심볼 미식별)'} — 변경 {f['n']}곳, {'/'.join(sorted(f['change']))}", 'code_location',
-                                          {'file': path, 'lines': [f['lo'], f['hi']]}, e['time']['start'], symbols=f['sym']))
-        if not byfile:     # no tree-sitter (pip install "agentmem[ast]") or unparsed language: still name the files
-            for path in dict.fromkeys(rel(m['file'], root) for m in e['modifications'] if m['kind'] in ('edit', 'write') and m.get('file')):
-                S['핵심 코드와 위치'].append(fact(f'{path} 수정 (행 범위 미식별)', 'code_location', {'file': path, 'lines': None}, e['time']['start'], verified=False))
+            how = ', '.join(f'{k} {f[k]}회' for k in ('write', 'edit') if f[k])
+            S['핵심 코드와 위치'].append(fact(f"{path} 수정 ({how}, 적용 {f['ok']}회)", 'code_location', {'file': path}, e['time']['start']))
         edits = [m for m in e['modifications'] if m['kind'] in ('edit', 'write')]
         checks = [m for m in e['modifications'] if m['kind'] == 'check']
         for m in edits:
@@ -144,7 +140,7 @@ def build(dcon, episodes, feature, purpose='', files=None, scope=None):
                       'verified=false 항목(LLM 요약, 경합, 미확인 주장)은 사실로 단정하지 말 것']}
 
 def _src(src):
-    if src.get('file'): return f"{src['file']}:L{src['lines'][0]}-L{src['lines'][1]}" if src.get('lines') else src['file']
+    if src.get('file'): return src['file']
     if 'session' in src: return f"세션 {src['session']} #{src['seq']}"
     if 'decisions' in src: return '결정 ' + ', '.join(src['decisions'])
     return None

@@ -1,6 +1,7 @@
 """Episode store: SQLite tables for episodes built by episodes.py, plus the queries the server needs.
 
-tables : sessions, episodes, tool_calls (L3), modifications, ast, episodes_fts (FTS5 trigram, BM25), ingest_state
+tables : sessions, episodes, tool_calls (L3), modifications, episodes_fts (FTS5 trigram, BM25), ingest_state
+(stores built before the AST removal are migrated on connect: the ast table and the symbols column are dropped)
 ingest(): transcripts whose content hash changed are rebuilt (a session that grew is replaced as a whole).
 """
 import base64, json, sqlite3, time
@@ -13,7 +14,7 @@ CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY, agent TEXT, re
   t_start TEXT, t_end TEXT, episodes INTEGER, compactions TEXT, model_changes TEXT, ingested_at TEXT);
 CREATE TABLE IF NOT EXISTS episodes (episode_id TEXT PRIMARY KEY, session_id TEXT, n INTEGER, repo_id TEXT, project_path TEXT,
   agent TEXT, model TEXT, t_start TEXT, t_end TEXT, category TEXT, request TEXT, final_reply TEXT, summary TEXT,
-  files TEXT, symbols TEXT, tools TEXT, body TEXT, ingested_at TEXT);
+  files TEXT, tools TEXT, body TEXT, ingested_at TEXT);
 CREATE INDEX IF NOT EXISTS ep_time ON episodes(t_start);
 CREATE INDEX IF NOT EXISTS ep_session ON episodes(session_id);
 CREATE TABLE IF NOT EXISTS tool_calls (episode_id TEXT, idx INTEGER, seq INTEGER, ts TEXT, tool TEXT, is_mcp INTEGER,
@@ -21,18 +22,29 @@ CREATE TABLE IF NOT EXISTS tool_calls (episode_id TEXT, idx INTEGER, seq INTEGER
   PRIMARY KEY (episode_id, idx));
 CREATE TABLE IF NOT EXISTS modifications (episode_id TEXT, idx INTEGER, seq INTEGER, ts TEXT, kind TEXT, file TEXT, command TEXT,
   attempt INTEGER, outcome TEXT, error TEXT, PRIMARY KEY (episode_id, idx));
-CREATE TABLE IF NOT EXISTS ast (episode_id TEXT, idx INTEGER, file TEXT, language TEXT, symbol_path TEXT, touches TEXT, node_type TEXT,
-  line_start INTEGER, line_end INTEGER, change TEXT, parsed INTEGER, has_syntax_error INTEGER, PRIMARY KEY (episode_id, idx));
-CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(episode_id UNINDEXED, request, final_reply, summary, files, symbols, tools,
+CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(episode_id UNINDEXED, request, final_reply, summary, files, tools,
   tokenize='trigram');
 CREATE TABLE IF NOT EXISTS ingest_state (transcript_path TEXT PRIMARY KEY, raw_hash TEXT, session_id TEXT, ingested_at TEXT);
 """
 
 def connect(path):
-    con = sqlite3.connect(path, check_same_thread=False, timeout=30); con.executescript(SCHEMA); return con
+    con = sqlite3.connect(path, check_same_thread=False, timeout=30)
+    if 'symbols' in [r[1] for r in con.execute('PRAGMA table_info(episodes)')]: _migrate_no_ast(con)
+    con.executescript(SCHEMA); return con
+
+def _migrate_no_ast(con):
+    """older stores: drop the AST table, the symbols column and rebuild the FTS index without it"""
+    con.executescript('DROP TABLE IF EXISTS ast; DROP TABLE IF EXISTS episodes_fts; ALTER TABLE episodes DROP COLUMN symbols;')
+    for line in SCHEMA.split(';'):
+        if 'episodes_fts' in line: con.execute(line)
+    con.execute('INSERT INTO episodes_fts SELECT episode_id, request, final_reply, coalesce(summary, \'\'), files, tools FROM episodes')
+    for eid, body in con.execute('SELECT episode_id, body FROM episodes').fetchall():
+        b = json.loads(body)
+        if 'ast' in b: b.pop('ast'); con.execute('UPDATE episodes SET body=? WHERE episode_id=?', (json.dumps(b, ensure_ascii=False), eid))
+    con.commit()
 
 def _drop_episode(con, eid):
-    for t in ('episodes', 'tool_calls', 'modifications', 'ast'): con.execute(f'DELETE FROM {t} WHERE episode_id=?', (eid,))
+    for t in ('episodes', 'tool_calls', 'modifications'): con.execute(f'DELETE FROM {t} WHERE episode_id=?', (eid,))
     con.execute('DELETE FROM episodes_fts WHERE episode_id=?', (eid,))
 
 def put(con, session, eps):
@@ -45,14 +57,13 @@ def put(con, session, eps):
     for e in eps:
         L1 = e['messages']['L1']; items = e['messages']['L3']['items']
         files = sorted({m['file'] for m in e['modifications'] if m.get('file')})
-        symbols = sorted({s for a in e['ast'] for s in (a.get('symbol_path') or []) + (a.get('touches') or [])})
         tools = sorted({x['tool'] for x in items})
         body = dict(e); body['messages'] = {'L1': L1, 'L2': e['messages']['L2']}      # L3 lives in tool_calls
         cat = (e.get('category') or {}).get('code')
-        con.execute('INSERT INTO episodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        con.execute('INSERT INTO episodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                     (e['episode_id'], e['session_id'], int(e['episode_id'].rsplit('#', 1)[1]), e['project']['repo_id'], e['project']['path'],
                      e['source']['agent'], e['source']['model'], e['time']['start'], e['time']['end'], cat, L1['request'], L1['final_reply'],
-                     L1.get('summary'), ' '.join(files), ' '.join(symbols), ' '.join(tools), json.dumps(body, ensure_ascii=False), now))
+                     L1.get('summary'), ' '.join(files), ' '.join(tools), json.dumps(body, ensure_ascii=False), now))
         con.executemany('INSERT INTO tool_calls VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                         [(e['episode_id'], i, x['seq'], x['ts'], x['tool'], int(x['is_mcp']), json.dumps(x['input'], ensure_ascii=False),
                           int(x['input_truncated']), json.dumps(x.get('input_truncated_fields', [])), int(x['result']['is_error']),
@@ -60,12 +71,8 @@ def put(con, session, eps):
         con.executemany('INSERT INTO modifications VALUES (?,?,?,?,?,?,?,?,?,?)',
                         [(e['episode_id'], i, m['seq'], m['ts'], m['kind'], m.get('file'), m.get('command'), m.get('attempt'), m['outcome'], m.get('error'))
                          for i, m in enumerate(e['modifications'])])
-        con.executemany('INSERT INTO ast VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
-                        [(e['episode_id'], i, a['file'], a.get('language'), json.dumps(a.get('symbol_path', [])), json.dumps(a.get('touches', [])),
-                          a.get('node_type'), a['line_range'][0], a['line_range'][1], a['change'], int(a['parsed']), int(bool(a.get('has_syntax_error'))))
-                         for i, a in enumerate(e['ast'])])
-        con.execute('INSERT INTO episodes_fts VALUES (?,?,?,?,?,?,?)',
-                    (e['episode_id'], L1['request'], L1['final_reply'], L1.get('summary') or '', ' '.join(files), ' '.join(symbols), ' '.join(tools)))
+        con.execute('INSERT INTO episodes_fts VALUES (?,?,?,?,?,?)',
+                    (e['episode_id'], L1['request'], L1['final_reply'], L1.get('summary') or '', ' '.join(files), ' '.join(tools)))
 
 # ---------------------------------------------------------------- read side (used by api/server.py)
 def l3(con, eid, offset=0, limit=None):
