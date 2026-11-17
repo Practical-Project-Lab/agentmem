@@ -353,7 +353,7 @@ components:
         usage: { type: object }
     Decision:
       type: object
-      required: [id, text, decided_at, why, chain, evidence]
+      required: [id, text, decided_at, why, chain, evidence, conflicts]
       properties:
         id: { type: string }
         text: { type: string }
@@ -386,6 +386,17 @@ components:
             msg_seq: { type: [integer, 'null'] }
             quote: { type: [string, 'null'], description: Verbatim source message excerpt }
             episode_id: { type: [string, 'null'], description: 'Episode that contains the decision (GET /v1/episodes/{id} for the work around it)' }
+        conflicts:
+          type: array
+          description: 'Open conflicts: other active decisions that give a different answer to the same question, not settled by a supersede link yet. Empty when none.'
+          items:
+            type: object
+            required: [with, topic]
+            properties:
+              with: { type: string, description: 'the other decision id, e.g. D-120' }
+              topic: { type: [string, 'null'], description: 'what the two disagree on' }
+              issue: { type: integer, description: 'conflict issue id' }
+              since: { type: [string, 'null'], description: 'when the conflict was found' }
     AnswerResponse:
       type: object
       required: [api_version, request_id, query, status, answer, alternatives, partial_candidates, candidates]
