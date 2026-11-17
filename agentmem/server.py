@@ -88,9 +88,6 @@ def where(f, as_of=None):
     if f.get('files'):
         w.append('(' + ' OR '.join(['EXISTS (SELECT 1 FROM modifications m WHERE m.episode_id=e.episode_id AND m.file LIKE ?)'] * len(f['files'])) + ')')
         p += ['%' + x for x in f['files']]
-    if f.get('symbols'):
-        w.append('(' + ' OR '.join(['EXISTS (SELECT 1 FROM ast a WHERE a.episode_id=e.episode_id AND (a.symbol_path LIKE ? OR a.touches LIKE ?))'] * len(f['symbols'])) + ')')
-        for s in f['symbols']: p += [f'%{json.dumps(s)}%'] * 2
     if f.get('tools'):
         w.append(f"EXISTS (SELECT 1 FROM tool_calls t WHERE t.episode_id=e.episode_id AND t.tool IN ({','.join('?' * len(f['tools']))}))"); p += f['tools']
     return w, p
@@ -102,12 +99,12 @@ def fts_query(text):
     long_ = [t for t in terms if len(t) >= 3]; short = [t for t in terms if len(t) == 2]
     return ' OR '.join('"' + t.replace('"', '""') + '"' for t in long_), long_, short
 
-SHORT_W = (1.0, 0.5, 1.5, 2.0, 2.0, 0.5)   # request, final_reply, summary, files, symbols, tools (same weights as bm25 columns)
+SHORT_W = (1.0, 0.5, 1.5, 2.0, 0.5)   # request, final_reply, summary, files, tools (same weights as bm25 columns)
 def short_score(row, short):
-    return sum(w for t in short for w, v in zip(SHORT_W, row[1:7]) if v and t in v.lower())
+    return sum(w for t in short for w, v in zip(SHORT_W, row[1:6]) if v and t in v.lower())
 
 def matched_on(row, terms):
-    fields = (('L1.request', 1), ('L1.final_reply', 2), ('L1.summary', 3), ('modifications.file', 4), ('ast.symbol_path', 5), ('L3.tool', 6))
+    fields = (('L1.request', 1), ('L1.final_reply', 2), ('L1.summary', 3), ('modifications.file', 4), ('L3.tool', 5))
     low = [t.lower() for t in terms]
     return [name for name, i in fields if row[i] and any(t in row[i].lower() for t in low)]
 
@@ -183,16 +180,16 @@ def search(body):
         w, p = where(f, body.get('as_of'))
         if cat and mode == 'filter': w.append('e.category = ?'); p.append(cat['code'])
         cond = (' AND ' + ' AND '.join(w)) if w else ''
-        cols = 'e.episode_id, e.request, e.final_reply, e.summary, e.files, e.symbols, e.tools, e.category'
+        cols = 'e.episode_id, e.request, e.final_reply, e.summary, e.files, e.tools, e.category'
         rows = {}
         if m:
-            for r in con.execute(f'SELECT {cols}, -bm25(episodes_fts, 0, 1.0, 0.5, 1.5, 2.0, 2.0, 0.5) '
+            for r in con.execute(f'SELECT {cols}, -bm25(episodes_fts, 0, 1.0, 0.5, 1.5, 2.0, 0.5) '
                                  f'FROM episodes_fts JOIN episodes e USING (episode_id) WHERE episodes_fts MATCH ?{cond}', [m] + p):
                 rows[r[0]] = r
         if short:
-            hit = ' OR '.join(f"instr(lower(coalesce({c},'')), ?) > 0" for c in ('e.request', 'e.final_reply', 'e.summary', 'e.files', 'e.symbols', 'e.tools'))
+            hit = ' OR '.join(f"instr(lower(coalesce({c},'')), ?) > 0" for c in ('e.request', 'e.final_reply', 'e.summary', 'e.files', 'e.tools'))
             for r in con.execute(f'SELECT {cols}, 0.0 FROM episodes e WHERE ({" OR ".join([f"({hit})"] * len(short))}){cond}',
-                                 [t for t in short for _ in range(6)] + p):
+                                 [t for t in short for _ in range(5)] + p):
                 rows.setdefault(r[0], r)
         lexical = bool(m or short)
         if not lexical:                                         # no usable term: newest first inside the filters
@@ -207,10 +204,10 @@ def search(body):
         rows = list(rows.values()); terms = terms + short
         def boost(r, s):
             if cat and mode == 'boost':
-                if r[7] == cat['code']: s *= 1.5
-                elif r[7] in (cat.get('alternatives') or []): s *= 1.2
+                if r[6] == cat['code']: s *= 1.5
+                elif r[6] in (cat.get('alternatives') or []): s *= 1.2
             return s
-        lex = lambda r: r[8] + short_score(r, short)
+        lex = lambda r: r[7] + short_score(r, short)
         if dense_ids:                                           # RRF over the lexical order and the dense order
             lex_order = [r[0] for r in sorted(rows, key=lambda r: (-lex(r), r[0])) if r[0] not in dense_ids or lex(r) > 0] if lexical else []
             fused = rrf_scores([lex_order, dense_ids] if lex_order else [dense_ids])
@@ -249,7 +246,8 @@ def decision_obj(con, dcon, Q, did, chain=None):
             'why': {'reason': w['reason'], 'reason_source': w['reason_source'], 'rejected': w['rejected'], 'spec_line': w['spec_line']},
             'chain': [{'id': d, 'decided_at': Q.card(dcon, d)['decided_at'], 'text': Q.card(dcon, d)['decision']} for d in ch],
             'evidence': {'session_id': c['session'], 'msg_seq': c['msg_seq'], 'quote': c['quote'],
-                         'episode_id': episode_of(con, c['session'], c['decided_at'])}}
+                         'episode_id': episode_of(con, c['session'], c['decided_at'])},
+            'conflicts': Q.conflicts(dcon, did)}
 
 def answer(body):
     """v0.6 decision store, answer v10: hybrid retrieval (BM25 + dense + rerank) -> answerer -> evidence check -> verifier.

@@ -25,7 +25,7 @@ layout = "per_project"             # one folder per project: data/<project>/{dec
                                    # "single" = everything in data/ (decisions of all projects compared together)
 
 # Transcript folders. Claude Code keeps one folder per working directory under ~/.claude/projects;
-# omp keeps sessions under ~/.omp/agent/sessions. Add one [[sources]] per folder you want to index.
+# omp keeps sessions under ~/.omp/agent/sessions, pi under ~/.pi/agent/sessions. Add one [[sources]] per folder you want to index.
 # [[sources]]
 # path = "~/.claude/projects/-Users-me-work-myapp"
 # glob = "*.jsonl"

@@ -158,6 +158,17 @@ def _same_alt(a, b, th=0.45):
     if min(len(A), len(B)) < 0.4 * max(len(A), len(B)): return False     # a single word vs a whole sentence: different
     return len(A & B) / max(1, min(len(A), len(B))) >= 0.65 or len(A & B) / max(1, len(A | B)) >= th
 
+def conflicts(con, did):
+    """open competing-decision issues this decision is part of: [{with, topic, issue, since}], one entry per other decision.
+    An issue is closed (state != 'open') once a supersede link settles it, so only unresolved conflicts come back."""
+    if not _has(con, 'issues'): return []
+    out = []
+    for iid, target, detail, created in con.execute("""SELECT id, target, detail, created_at FROM issues
+                                                       WHERE kind='competing_actives' AND state='open' AND ','||target||',' LIKE ?""", (f'%,{did},%',)):
+        topic = (json.loads(detail or '{}') or {}).get('topic')
+        out += [{'with': o, 'topic': topic, 'issue': iid, 'since': created} for o in target.split(',') if o and o != did]
+    return out
+
 def why_block(con, did):
     """spec template §4 '왜': <결정> — <이유>. 기각: <대안>
     rejected alternatives come from: recorded (extraction), backfilled (why_backfill table, verbatim-checked against the

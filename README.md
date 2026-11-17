@@ -1,6 +1,6 @@
 # agentmem
 
-코딩 에이전트 대화 기록(Claude Code, omp)에서 **결정**을 뽑아 쌓고, 나중에 다른 에이전트가 "X를 어떻게 하기로 했고 왜 그랬나"를 물으면 근거와 함께 답하는 도구예요.
+코딩 에이전트 대화 기록(Claude Code, omp, pi)에서 **결정**을 뽑아 쌓고, 나중에 다른 에이전트가 "X를 어떻게 하기로 했고 왜 그랬나"를 물으면 근거와 함께 답하는 도구예요.
 
 - 결정마다 원문 인용(verbatim quote)이 붙고, 인용이 대화에 실제로 없으면 버려요.
 - 결정이 나중에 바뀌면 대체 관계(`superseded_by`)로 이어서, 답할 때 "이전 결정 → 현재 결정" 이력을 함께 줘요.
@@ -12,7 +12,7 @@
 ## 라이프사이클
 
 ```
-transcripts (Claude Code / omp JSONL)
+transcripts (Claude Code / omp / pi JSONL)
    │  agentmem update  (새로 생기거나 바뀐 transcript만, 몇 번을 다시 돌려도 안전)
    ├─ 1 ingest    세션·메시지 저장, 프로젝트(scope) 지정 ─────────────── 규칙 기반 (LLM 없음)
    ├─ 2 episodes  요청 단위 에피소드 + L1 요약·카테고리 ──────────────── LLM
@@ -41,7 +41,6 @@ git clone <this repo> && cd agentmem
 python3.11 -m venv .venv && . .venv/bin/activate
 pip install -e .                 # 최소 설치: BM25 검색만
 pip install -e ".[dense]"        # 권장: bge-m3 + reranker (하이브리드 검색, 중복 병합). torch 포함
-pip install -e ".[ast]"          # 선택: 수정한 코드의 함수·클래스 위치 (tree-sitter)
 pip install -e ".[api]"          # 선택: Anthropic API 백엔드
 scripts/fetch_models.sh          # 선택: 모델 4.5GB를 ./models에 미리 받기 (없으면 첫 실행 때 Hugging Face에서 받아요)
 ```
@@ -75,6 +74,9 @@ glob = "*.jsonl"
 
 [[sources]]                                   # omp
 path = "~/.omp/agent/sessions"
+
+[[sources]]                                   # pi: /tree·/fork로 버린 가지는 읽지 않아요
+path = "~/.pi/agent/sessions"
 
 [[projects]]                                  # 결정 scope. 세션의 작업 폴더로 정해요
 name = "todoapp"
