@@ -1,7 +1,8 @@
 """REST server: episode search and decision answers over the two stores (standard library + optional dense).
 
 started by `agentmem serve` (see cli.py). Endpoints: POST /v1/search, POST /v1/answer, GET /v1/episodes,
-GET /v1/episodes/{id}, GET /v1/sessions/{id}, POST /v1/classify, GET /v1/categories. Spec: openapi.yaml, docs/API.md.
+GET /v1/episodes/{id}, GET /v1/sessions/{id}, POST /v1/classify, GET /v1/categories (spec: openapi.yaml, docs/API.md),
+POST /mcp (MCP tools, agentmem/mcp.py, docs/MCP.md).
 Binds to 127.0.0.1 by default: episodes contain raw transcript content (tool inputs and outputs).
 """
 import json, os, re, sqlite3, sys, threading, time, uuid
@@ -12,7 +13,7 @@ from . import episode_store as S
 from .episodes import CATEGORIES
 
 API_VERSION = '1.2'
-CFG = {'db': None, 'ddb': None, 'llm': True, 'ep_idx': None, 'dec_idx': None, 'log': None}
+CFG = {'cfg': None, 'db': None, 'ddb': None, 'llm': True, 'ep_idx': None, 'dec_idx': None, 'log': None}
 DENSE_K = 50                     # dense candidates per search, fused with the BM25 list by RRF
 _log_lock = threading.Lock()
 
@@ -325,12 +326,24 @@ class H(BaseHTTPRequestHandler):
         if path == '/v1/search': return self.run(lambda: search(self.body()))
         if path == '/v1/answer': return self.run(lambda: answer(self.body()))
         if path == '/v1/classify': return self.run(lambda: classify_ep(self.body()))
+        if path == '/mcp': return self.mcp()
         self.send(404, {'error': {'code': 'NOT_FOUND', 'message': path, 'retryable': False}})
 
-def serve(cfg, host=None, port=None, llm_on=True, dense_on=True, log=True):
-    host = host or cfg['server']['host']; port = port or cfg['server']['port']
+    def mcp(self):
+        """MCP over HTTP (agentmem/mcp.py): JSON-RPC answers, errors included, are 200; a notification is 202 with no body."""
+        from . import mcp as M
+        n = int(self.headers.get('Content-Length') or 0)
+        try: msg = json.loads(self.rfile.read(n) or b'null')
+        except ValueError: return self.send(200, {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'parse error'}})
+        out = M.handle(CFG['cfg'], msg)
+        if out is None:
+            self.send_response(202); self.send_header('Content-Length', '0'); self.end_headers(); return
+        self.send(200, out)
+
+def setup(cfg, llm_on=True, dense_on=True, log=True):
+    """open the stores and (optionally) the dense indexes; shared by the HTTP server and the MCP stdio server"""
     ddb = cfg.p('decisions.db')
-    CFG.update(db=cfg.p('episodes.db'), ddb=ddb if os.path.exists(ddb) else None, llm=llm_on,
+    CFG.update(cfg=cfg, db=cfg.p('episodes.db'), ddb=ddb if os.path.exists(ddb) else None, llm=llm_on,
                log=cfg.p('query_log.jsonl') if (log and cfg['server']['log']) else None)
     S.connect(CFG['db']).close()
     from .config import setup_dense
@@ -341,6 +354,10 @@ def serve(cfg, host=None, port=None, llm_on=True, dense_on=True, log=True):
         CFG['ep_idx'] = D.Index(cfg.p('dense.pt'), 'episodes').sync(D.episode_rows(con))
         if dcon: CFG['dec_idx'] = D.Index(cfg.p('dense.pt'), 'decisions').sync(D.decision_rows(dcon))
         con.close(); dcon and dcon.close()
+
+def serve(cfg, host=None, port=None, llm_on=True, dense_on=True, log=True):
+    host = host or cfg['server']['host']; port = port or cfg['server']['port']
+    setup(cfg, llm_on, dense_on, log)
     print(f'listening on http://{host}:{port}  data={cfg["data"]["dir"]}  llm={llm_on}  dense={CFG["ep_idx"] is not None}  '
           f'log={CFG["log"]}', flush=True)
     ThreadingHTTPServer((host, port), H).serve_forever()

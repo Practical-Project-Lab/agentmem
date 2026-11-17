@@ -115,6 +115,32 @@ api_cap_usd = 30.0                               # 모든 실행 누적 상한 (
 - 비용 기록(`api_ledger.jsonl`)에는 키 대신 `file:2` 같은 이름만 남아요. 환경 변수 `AGENTMEM_BACKEND`, `AGENTMEM_API_KEYS_FILE`, `AGENTMEM_FORCE_MODEL`, `AGENTMEM_BUDGET_USD`, `AGENTMEM_API_CAP_USD`로 설정을 덮어쓸 수 있어요.
 - `agentmem llm-check`: 아주 짧은 호출 한 번으로 키·모델·비용 기록을 확인해요.
 
+## MCP로 에이전트에 붙이기
+
+에이전트(pi 플러그인, Claude Code, 다른 MCP 클라이언트)가 작업하면서 결정 기억을 도구로 불러 쓸 수 있어요. 도구는 모두 읽기 전용이에요.
+
+| 도구 | 하는 일 |
+|---|---|
+| `memory_ask` | X를 어떻게 하기로 했고 왜 그랬나 (`/v1/answer`와 같음, LLM 사용) |
+| `memory_search` | 과거 에피소드 검색 (BM25 + bge-m3) |
+| `memory_episode` | 에피소드 하나 펼쳐 보기 (L1 요약, L2 코드, L3 도구 호출) |
+| `memory_file` | 파일에 연결된 현재 결정 (수정 전에 확인) |
+| `memory_status` | 프로젝트별 결정 수, 마지막 갱신 |
+
+두 가지 방식으로 붙일 수 있어요.
+
+```bash
+# 1) stdio: 클라이언트가 하위 프로세스로 띄워요 (로컬)
+claude mcp add agentmem -- agentmem -c /path/to/agentmem.toml mcp
+# 2) HTTP: agentmem serve가 REST와 함께 POST /mcp도 받아요 (서버)
+agentmem serve --port 8765        # → http://127.0.0.1:8765/mcp
+```
+
+- 프로토콜은 팀 rag_db 하네스 MCP(`api/HARNESS.md`)와 같은 규칙이에요: MCP `2026-07-28` stateless, `server/discover`·`tools/list`·`tools/call`, `params._meta`에 버전. 그래서 pi 플러그인이 두 서버를 같은 방식으로 부를 수 있어요.
+- `initialize`로 시작하는 예전 클라이언트(2025-06-18, 2025-11-25)도 받아요.
+- 결과는 `structuredContent`에 담고, 같은 JSON을 `content[0].text`에도 넣어요. 인자가 잘못되면 `isError: true`예요.
+- stdio 모드에서는 로그를 stderr로만 보내요. stdout에는 JSON-RPC만 나가요.
+
 ## 비용과 시간 (참고)
 
 | 데이터 | 처리 | CLI 환산 비용 | 시간 |
@@ -147,4 +173,3 @@ python tests/contract_test.py --url http://localhost:8765   # 실행 중인 서�
 - 프롬프트가 한국어라 결정·요약이 한국어로 저장돼요. 질문은 한국어·영어 모두 되지만(bge-m3), 다른 언어로 저장하려면 프롬프트를 바꿔야 해요.
 - 평가는 SWE-chat(영어 대화, 4개 레포)과 LLM이 만든 질문으로 했어요. 실제 사용 질문으로는 아직 평가하지 않았어요. `query_log.jsonl`에 쌓이는 질문으로 다시 평가하는 게 다음 단계예요.
 - transcript는 뒤에 덧붙기만 한다고 가정해요(append-only). 중간이 바뀐 파일은 새 메시지만 반영돼요.
-- MCP 도구로는 아직 노출하지 않았어요(REST만).
