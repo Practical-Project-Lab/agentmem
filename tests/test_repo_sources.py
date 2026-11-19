@@ -109,6 +109,22 @@ class Repo(unittest.TestCase):
         self.assertEqual(got, {(7, 'pr', ('pr',)), (5, 'issue', ('closes',)), (3, 'issue', ('mentioned',))})
         self.assertEqual(GH.slug_of(self.pc), 'acme/todoapp')
 
+    def test_3b_pr_opened_after_the_commit(self):          # re-review: an empty answer marked the commit as checked
+        from datetime import datetime, timezone
+        CODE.run(self.con, self.econ, self.pc, log=lambda *a: None)
+        self.con.execute('DELETE FROM commit_prs'); self.con.execute('DELETE FROM commit_prs_checked'); self.con.commit()
+        soon = datetime(2026, 3, 12, tzinfo=timezone.utc)
+        api = lambda path, *a: []                                                   # no PR yet
+        GH.sync_commit_prs(self.con, 'acme/todoapp', api, now=soon)
+        self.assertEqual(self.con.execute('SELECT count(*) FROM commit_prs_checked').fetchone()[0], 0)
+        api = lambda path, *a: [{'number': 8, 'title': 'late PR'}] if path.endswith(f'{self.landed}/pulls') else []
+        st = GH.sync_commit_prs(self.con, 'acme/todoapp', api, now=soon)            # next run: the PR exists now
+        self.assertEqual(st['commit_pr_links'], 1)
+        self.assertIn((self.landed, 8), self.con.execute('SELECT sha, number FROM commit_prs').fetchall())
+        self.con.execute('DELETE FROM commit_prs_checked'); self.con.commit()
+        GH.sync_commit_prs(self.con, 'acme/todoapp', lambda path, *a: [], now=datetime(2026, 6, 1, tzinfo=timezone.utc))
+        self.assertGreater(self.con.execute('SELECT count(*) FROM commit_prs_checked').fetchone()[0], 0)   # old enough: settled
+
     def test_4_in_decision_object(self):
         SV.setup(self.cfg, llm_on=False, dense_on=False, log=False); SV.select('todoapp')
         from agentmem import answer as Q, mcp as M

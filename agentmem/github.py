@@ -60,8 +60,13 @@ def sync_items(con, slug, api=gh):
     con.commit()
     return {'fetched': len(items), 'prs': len(prs)}
 
-def sync_commit_prs(con, slug, api=gh):
-    """which PR each landed commit belongs to (one call per landed commit, once)"""
+RECHECK_DAYS = 30
+
+def sync_commit_prs(con, slug, api=gh, now=None):
+    """which PR each landed commit belongs to (one call per landed commit). A commit with no PR yet is asked again on
+    later runs (the PR is often opened after the commit) until it is RECHECK_DAYS old; one with a PR is settled."""
+    from datetime import datetime, timezone, timedelta
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=RECHECK_DAYS)
     shas = [s for (s,) in con.execute('SELECT DISTINCT landed_sha FROM decision_code WHERE landed_sha IS NOT NULL AND landed_sha NOT IN (SELECT sha FROM commit_prs_checked)')]
     n = 0
     for sha in shas:
@@ -73,7 +78,10 @@ def sync_commit_prs(con, slug, api=gh):
                 con.execute('INSERT OR REPLACE INTO gh_items VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                             (p['number'], 'pr', p.get('title'), 'merged' if p.get('merged_at') else p.get('state'), p.get('html_url'),
                              (p.get('user') or {}).get('login'), p.get('created_at'), p.get('updated_at'), p.get('closed_at'), p.get('merged_at'), (p.get('body') or '')[:20000]))
-        con.execute('INSERT OR IGNORE INTO commit_prs_checked VALUES (?)', (sha,))
+        ts = (con.execute('SELECT ts FROM commits WHERE sha=?', (sha,)).fetchone() or [None])[0]
+        try: old = ts is not None and datetime.fromisoformat(ts.replace('Z', '+00:00')) < cutoff
+        except ValueError: old = True
+        if pulls or old: con.execute('INSERT OR IGNORE INTO commit_prs_checked VALUES (?)', (sha,))
     con.commit()
     return {'commits_checked': len(shas), 'commit_pr_links': n}
 
