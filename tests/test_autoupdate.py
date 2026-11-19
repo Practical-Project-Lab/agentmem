@@ -103,6 +103,24 @@ class ReviewFixes(unittest.TestCase):
         AU._leave_note(self.cfg, ['ingest']); AU._leave_note(self.cfg, ['files'])      # two requests merge
         self.assertEqual(AU._take_note(self.cfg), ['files', 'ingest'])
 
+    def test_failed_pass_keeps_the_request(self):          # re-review: the pass serving a note fails
+        AU._leave_note(self.cfg, None)                                              # a full update was asked for
+        saved = P.update
+        def boom(c, st, log): raise RuntimeError('LLM limit')
+        P.update = boom
+        try:
+            with self.assertRaises(RuntimeError): AU.run(self.cfg, ['ingest'], log=lambda *a: None)
+        finally: P.update = saved
+        self.assertIs(AU._read(self.cfg.root('.update.pending')), None)            # still there, still "every stage"
+
+    def test_llm_check_on_a_fresh_machine(self):           # re-review: the CLI backend ran inside a data dir not made yet
+        bin_ = os.path.join(self.home, 'bin'); os.makedirs(bin_)
+        open(os.path.join(bin_, 'claude'), 'w').write('#!/bin/sh\ncat >/dev/null; echo \'{"result": "{\\"ok\\": true}", "total_cost_usd": 0.0001}\'\n')
+        os.chmod(os.path.join(bin_, 'claude'), 0o755)
+        r = subprocess.run([sys.executable, '-m', 'agentmem', '-c', self.path, 'llm-check'], cwd=ROOT, capture_output=True, text=True, timeout=60,
+                           env={**os.environ, 'HOME': self.home, 'PYTHONPATH': ROOT, 'PATH': bin_ + ':' + os.environ['PATH'], 'AGENTMEM_BACKEND': 'cli'})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout); self.assertIn('"ok": true', r.stdout)
+
     def test_requester_takes_over_a_finished_holder(self):
         AU._leave_note(self.cfg, ['ingest'])                                       # a note left by an earlier request
         calls = []; saved = P.update; P.update = lambda c, st, log: (calls.append(st), (1, {'total': {}}))[1]

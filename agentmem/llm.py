@@ -48,6 +48,7 @@ def _log(rec):
 
 def _run(cmd, prompt, timeout):
     """own process group; on timeout kill the whole group (CLI children can keep the pipes open and hang the call)."""
+    os.makedirs(CFG['data_dir'], exist_ok=True)             # the CLI runs inside the data dir (first run: not there yet)
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          cwd=CFG['data_dir'], start_new_session=True)
     try:

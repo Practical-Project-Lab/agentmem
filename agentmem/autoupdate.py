@@ -81,7 +81,8 @@ def run(cfg, stages=None, if_idle=False, log=print, max_passes=20):
       * the holder takes the note before each pass and, after releasing the lock, looks for it again; a note found
         then means a request arrived after its last check, so it takes the lock again (or leaves it to whoever has it)
       * the requester tries the lock after writing the note, so a holder that already finished is replaced by it
-      * a pass run for a note covers the note's stages and the holder's own (None = every stage)"""
+      * a pass run for a note covers the note's stages and the holder's own (None = every stage)
+      * a pass that fails puts the note back, so the next update (or the next hook call) does that request"""
     from . import pipeline as P
     os.makedirs(cfg.root(), exist_ok=True)
     out, noted = [], False
@@ -91,7 +92,10 @@ def run(cfg, stages=None, if_idle=False, log=print, max_passes=20):
                 while len(out) < max_passes:
                     note = _take_note(cfg)
                     run_stages = stages if note is False else _merge(stages, note)
-                    out.append(P.update(cfg, run_stages, log))
+                    try: out.append(P.update(cfg, run_stages, log))
+                    except BaseException:
+                        if note is not False: _leave_note(cfg, note)      # the request it served is not done: keep it
+                        raise
                     if not os.path.exists(cfg.root('.update.pending')): break
                     log('changes arrived during the update: one more pass')
         except Busy:
