@@ -72,6 +72,7 @@ class ApiCap(unittest.TestCase):
         tmp = tempfile.mkdtemp(); saved = L._api_call
         try:
             L.configure(backend='api', data_dir=tmp, api_cap=1.0, budget=100.0)
+            L.CFG['ledger'] = os.path.join(tmp, 'api_ledger.jsonl')          # another test may have left its own ledger path
             est = L.estimate('x' * 3000, L.CFG['model']); L.CFG['api_cap'] = est * 1.5    # room for one call, not two
             from types import SimpleNamespace as NS                                          # the reservation covers the worst reply
             worst = L.cost_of(L.CFG['model'], NS(input_tokens=1500, output_tokens=int(L.CFG['max_tokens'])))
@@ -84,6 +85,7 @@ class ApiCap(unittest.TestCase):
             def go():
                 try: res.append(L.llm('x' * 3000, 'test')[0])
                 except L.BudgetExceeded: res.append('cap')
+                except Exception as e: res.append(f'{type(e).__name__}: {e}')
             ts = [threading.Thread(target=go) for _ in range(2)]
             for t in ts: t.start()
             for t in ts: t.join()
