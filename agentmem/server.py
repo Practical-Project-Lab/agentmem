@@ -416,6 +416,8 @@ class H(BaseHTTPRequestHandler):
         if path.startswith('/v1/episodes/'): return self.run(lambda: get_episode(unquote(path[len('/v1/episodes/'):]), q))
         if path.startswith('/v1/sessions/'): return self.run(lambda: get_session(unquote(path[len('/v1/sessions/'):])))
         if path == '/v1/categories': return self.run(lambda: (200, [{'code': k, 'label': v} for k, v in CATEGORIES.items()]))
+        if path == '/mcp':                             # no SSE stream: the transport spec asks for 405 here
+            self.send_response(405); self.send_header('Allow', 'POST'); self.send_header('Content-Length', '0'); self.end_headers(); return
         self.send(404, {'error': {'code': 'NOT_FOUND', 'message': path, 'retryable': False}})
     def do_POST(self):
         path = urlparse(self.path).path

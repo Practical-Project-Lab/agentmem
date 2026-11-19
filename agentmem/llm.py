@@ -117,10 +117,29 @@ def cost_of(model, usage):
 
 class _Fatal(Exception): pass          # not worth retrying (refusal, bad request)
 
+_INFLIGHT = [0.0]                      # estimated cost of API calls sent but not yet in the ledger
+
+def estimate(prompt, model):
+    """upper bound of one call's cost, reserved against api_cap while the call runs: ~2 chars per token (Korean runs
+    denser than English) and a reply as long as max_tokens allows, at the long-prompt price when it could apply"""
+    pi, po = PRICE.get(model, PRICE['claude-sonnet-5-5'])
+    tin = len(prompt) / 2
+    if model in PRICE_LONG and tin > PRICE_LONG[model][0]: _, pi, po = PRICE_LONG[model]
+    return (tin * pi + int(CFG['max_tokens']) * po) / 1e6
+
 def _api(prompt, model, timeout):
+    est = estimate(prompt, model)
+    with _LOCK:                       # concurrent calls cannot all pass the cap check before any of them is recorded
+        spent = api_spent()
+        if spent + _INFLIGHT[0] + est > CFG['api_cap']:
+            raise BudgetExceeded(f'API total ${spent:.2f} (+${_INFLIGHT[0]:.2f} in flight) + this call ~${est:.2f} > cap ${CFG["api_cap"]:.2f} ({_ledger()})')
+        _INFLIGHT[0] += est
+    try: return _api_call(prompt, model, timeout)
+    finally:
+        with _LOCK: _INFLIGHT[0] -= est
+
+def _api_call(prompt, model, timeout):
     import anthropic
-    with _LOCK:
-        if api_spent() >= CFG['api_cap']: raise BudgetExceeded(f'API total ${api_spent():.2f} >= cap ${CFG["api_cap"]:.2f} ({_ledger()})')
     kw = {'output_config': {'effort': CFG['effort']}} if CFG['effort'] else {}
     t0 = time.time()
     for label, key in _keys():
@@ -153,9 +172,31 @@ def _set_aside(label, why):
         if label not in _KEYS['dead']:
             _KEYS['dead'].add(label); print(f'[llm] API key {label} set aside: {why}; trying the next key', flush=True)
 
-def llm(prompt, step, timeout=600, retries=4, model=None, text=False):
+NULL = type(None)
+
+def shape_error(obj, shape):
+    """None when obj matches shape, else what is wrong. shape: {key: spec}; spec is a type / tuple of types, or [item]
+    for a list whose items match item (dict, or {key: spec} for objects with those keys). [] / {} are valid values."""
+    if not isinstance(obj, dict): return f'top level is {type(obj).__name__}, not an object'
+    for k, spec in shape.items():
+        if k not in obj: return f'no "{k}"'
+        v = obj[k]
+        if isinstance(spec, list):
+            if not isinstance(v, list): return f'"{k}" is {type(v).__name__}, not a list'
+            item = spec[0] if spec else None
+            for i, x in enumerate(v):
+                if item is dict and not isinstance(x, dict): return f'"{k}"[{i}] is not an object'
+                if isinstance(item, dict):
+                    err = shape_error(x, item)
+                    if err: return f'"{k}"[{i}]: {err}'
+        elif not isinstance(v, spec): return f'"{k}" is {type(v).__name__}'
+    return None
+
+def llm(prompt, step, timeout=600, retries=4, model=None, text=False, keys=()):
     """-> (parsed JSON object, cost); text=True -> (reply text, cost) for free-form output (handoff documents). Raises LLMError after retries (a failed call never looks like an empty result,
-    so watermarks never move past unprocessed messages) and BudgetExceeded once the process budget is used up."""
+    so watermarks never move past unprocessed messages) and BudgetExceeded once the process budget is used up.
+    keys: names that must be at the top level, or a shape for shape_error() (types too). A reply with no JSON object or
+    of the wrong shape is a failed attempt (retried, then LLMError), never {}: callers move watermarks only on success."""
     model = CFG['force_model'] or model or CFG['model']; last = ''; attempt = -1
     while attempt + 1 < retries:
         attempt += 1
@@ -175,8 +216,12 @@ def llm(prompt, step, timeout=600, retries=4, model=None, text=False):
             if txt.strip(): return txt.strip(), cost
             last = 'empty reply'; continue
         m = re.search(r'\{[\s\S]*\}', txt)
-        try: return (json.loads(m.group(0)) if m else {}), cost
-        except json.JSONDecodeError: last = 'unparseable JSON: ' + txt[:200]
+        if not m: last = 'no JSON object in reply: ' + txt[:200]; continue
+        try: obj = json.loads(m.group(0))
+        except json.JSONDecodeError: last = 'unparseable JSON: ' + txt[:200]; continue
+        err = shape_error(obj, keys if isinstance(keys, dict) else {k: object for k in keys})
+        if err: last = f'reply of the wrong shape ({err}): ' + txt[:200]; continue
+        return obj, cost
     raise LLMError(f'{step}: {last}')
 
 def norm(s): return re.sub(r'\s+', ' ', s or '').strip()

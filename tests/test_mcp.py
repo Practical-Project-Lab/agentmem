@@ -117,6 +117,8 @@ class Transports(unittest.TestCase):
         s, b = post({'jsonrpc': '2.0', 'id': 7, 'method': 'tools/list', 'params': META})
         self.assertEqual((s, len(json.loads(b)['result']['tools'])), (200, 6))
         self.assertEqual(post({'jsonrpc': '2.0', 'method': 'notifications/initialized'}), (202, b''))
+        with self.assertRaises(urllib.error.HTTPError) as e: urllib.request.urlopen('http://127.0.0.1:18766/mcp')   # no SSE: 405
+        self.assertEqual((e.exception.code, e.exception.headers.get('Allow')), (405, 'POST'))
 
 if __name__ == '__main__':
     unittest.main()

@@ -167,7 +167,9 @@ def conflicts(con, did):
     for iid, target, detail, created in con.execute("""SELECT id, target, detail, created_at FROM issues
                                                        WHERE kind='competing_actives' AND state='open' AND ','||target||',' LIKE ?""", (f'%,{did},%',)):
         topic = (json.loads(detail or '{}') or {}).get('topic')
-        out += [{'with': o, 'topic': topic, 'issue': iid, 'since': created} for o in target.split(',') if o and o != did]
+        others = [o for o in target.split(',') if o and o != did]
+        live = {d for (d,) in con.execute(f"SELECT decision_id FROM decisions WHERE status='active' AND decision_id IN ({','.join('?' * len(others))})", others)} if others else set()
+        out += [{'with': o, 'topic': topic, 'issue': iid, 'since': created} for o in others if o in live]   # replaced ones drop out
     return out
 
 def why_block(con, did):
@@ -208,7 +210,7 @@ def answer(con, q, cands, verify=None, order='rank', partial='demote', verify_mo
     for i, c in enumerate(cands):
         fam = {c['id'], *history(con, c['id']), *dups(con, c['id'])}; shown |= fam
         for x in fam: crank.setdefault(x, i)
-    out, _ = llm(GROUNDED_V7.format(q=q, cands=render_v4(con, cands, reasons=True)), 'query_answer')
+    out, _ = llm(GROUNDED_V7.format(q=q, cands=render_v4(con, cands, reasons=True)), 'query_answer', keys={'answers': [dict]})
     picks = [x for x in (out.get('answers') or []) if isinstance(x, dict)][:3]
     found = {}
     for x in picks:
