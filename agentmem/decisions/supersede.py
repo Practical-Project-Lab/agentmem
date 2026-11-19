@@ -104,21 +104,24 @@ def confirm(con, step, batch=40):
     rows = con.execute("""SELECT l.from_id, l.to_id, a.decision, a.quote, b.decision, b.quote, a.decided_at, b.decided_at
                           FROM links l JOIN decisions a ON a.decision_id=l.from_id JOIN decisions b ON b.decision_id=l.to_id
                           WHERE l.kind='supersedes' AND l.status='pending'""").fetchall()
-    st = {'pending': len(rows), 'confirmed': 0, 'rejected_llm': 0, 'rejected_time_order': 0}
+    st = {'pending': len(rows), 'confirmed': 0, 'rejected_llm': 0, 'rejected_time_order': 0, 'unanswered': 0}
     verdict = {}
     for i in range(0, len(rows), batch):
         part = rows[i:i + batch]
         res, _ = llm(CONFIRM.format(pairs='\n\n'.join(f'새 결정 {a}: {ad} (근거: "{aq}")\n이전 결정 {b}: {bd} (근거: "{bq}")'
                                                       for a, b, ad, aq, bd, bq, _, _ in part)), f'confirm_s{step}', keys={'pairs': [dict]})
-        verdict.update({(p.get('new'), p.get('old')): p.get('supersedes') for p in res.get('pairs', []) if isinstance(p, dict)})
+        verdict.update({(p.get('new'), p.get('old')): p['supersedes'] for p in res['pairs'] if isinstance(p.get('supersedes'), bool)})
     for a, b, _, _, _, _, at, bt in rows:
         if not at or not bt or parse(at) <= parse(bt): st['rejected_time_order'] += 1; status = 'rejected_time'
-        elif verdict.get((a, b)) is True:
+        elif (a, b) not in verdict:                     # the reply skipped this pair: ask again next run, never "rejected"
+            st['unanswered'] += 1; continue
+        elif verdict[(a, b)] is True:
             st['confirmed'] += 1; status = 'confirmed'
             con.execute("UPDATE decisions SET status='superseded', superseded_by=?, valid_to=? WHERE decision_id=?", (a, at, b))
         else: st['rejected_llm'] += 1; status = 'rejected'
         con.execute("UPDATE links SET status=? WHERE from_id=? AND to_id=? AND kind='supersedes'", (status, a, b))
-    con.execute("UPDATE decisions SET status='active' WHERE status='pending'")      # a pending decision is active once its links are judged
+    con.execute("""UPDATE decisions SET status='active' WHERE status='pending' AND decision_id NOT IN
+                   (SELECT from_id FROM links WHERE kind='supersedes' AND status='pending')""")   # active once all its links are judged
     st['conflicts_closed'] = close_stale_conflicts(con)
     con.commit(); return st
 

@@ -19,11 +19,11 @@ class Replies(Base):
     def test_no_json_or_missing_key_is_an_error(self):
         L.CFG['backend'] = 'cli'
         for reply in ('결정이 없습니다.', '{"other": []}', '{"decisions": null}', '{"decisions": "없음"}', '{"decisions": [1]}',
-                      '{"decisions": [{"quote": "q"}]}'):
+                      '{"decisions": [{"quote": "q"}]}', '{"decisions": [{"decision": "d", "quote": "q"}]}'):   # no msg_seq
             L._cli = lambda p, m, t, r=reply: (r, 0.0, 1, None)
-            with self.assertRaises(L.LLMError, msg=reply): L.llm('x', 'extract_s1', retries=2, keys={'decisions': [{'decision': str, 'quote': str}]})
+            with self.assertRaises(L.LLMError, msg=reply): L.llm('x', 'extract_s1', retries=2, keys={'decisions': [{'decision': str, 'quote': str, 'msg_seq': int}]})
         L._cli = lambda p, m, t: ('{"decisions": []}', 0.0, 1, None)
-        self.assertEqual(L.llm('x', 'extract_s1', keys={'decisions': [{'decision': str, 'quote': str}]})[0], {'decisions': []})   # empty is fine
+        self.assertEqual(L.llm('x', 'extract_s1', keys={'decisions': [{'decision': str, 'quote': str, 'msg_seq': int}]})[0], {'decisions': []})   # empty is fine
 
     def test_extract_watermark_stays(self):
         DS.ingest(self.con, self.cfg, T.find(self.cfg), log=lambda *a: None)
@@ -60,6 +60,21 @@ class Compete(Base):
         SU.competing(self.con, 3)
         self.assertEqual(len(calls), 1); self.assertIn('D-002', calls[0])                # run 2's decision is compared
         self.assertEqual({d for (d,) in self.con.execute('SELECT decision_id FROM compete_done')}, {'D-001', 'D-002'})
+
+    def test_confirm_keeps_unanswered_pairs(self):          # re-review: pairs: [] recorded every pair as rejected
+        self.add('D-001', '저장소는 SQLite', 1); self.add('D-002', '저장소는 Postgres', 2); self.add('D-003', '테스트는 pytest', 3)
+        self.con.execute("UPDATE decisions SET status='pending' WHERE decision_id IN ('D-002','D-003')")
+        self.con.execute("INSERT INTO links VALUES ('decision','D-002','decision','D-001','supersedes','extractor','pending',NULL)")
+        self.con.execute("INSERT INTO links VALUES ('decision','D-003','decision','D-001','supersedes','extractor','pending',NULL)"); self.con.commit()
+        SU.llm = lambda p, s, **k: ({'pairs': [{'new': 'D-003', 'old': 'D-001', 'supersedes': False}]}, 0.0)   # D-002 pair skipped
+        st = SU.confirm(self.con, 4)
+        self.assertEqual((st['unanswered'], st['rejected_llm']), (1, 1))
+        links = dict(((a, b), s) for a, b, s in self.con.execute("SELECT from_id, to_id, status FROM links"))
+        self.assertEqual(links, {('D-002', 'D-001'): 'pending', ('D-003', 'D-001'): 'rejected'})
+        self.assertEqual(dict(self.con.execute("SELECT decision_id, status FROM decisions WHERE decision_id IN ('D-002','D-003')")),
+                         {'D-002': 'pending', 'D-003': 'active'})
+        SU.llm = lambda p, s, **k: ({'pairs': [{'new': 'D-002', 'old': 'D-001', 'supersedes': True}]}, 0.0)
+        self.assertEqual(SU.confirm(self.con, 5)['confirmed'], 1)                       # asked again, then settled
 
     def test_replaced_decision_leaves_conflicts(self):
         for i, t in enumerate(('A', 'B', 'C'), 1): self.add(f'D-00{i}', t, 1)
