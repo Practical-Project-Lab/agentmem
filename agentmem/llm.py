@@ -116,10 +116,27 @@ def cost_of(model, usage):
 
 class _Fatal(Exception): pass          # not worth retrying (refusal, bad request)
 
+_INFLIGHT = [0.0]                      # estimated cost of API calls sent but not yet in the ledger
+
+def estimate(prompt, model):
+    """upper-side guess of one call's cost, reserved against api_cap while the call runs (~3 chars per token, a
+    4,000-token reply)"""
+    pi, po = PRICE.get(model, PRICE['claude-sonnet-5-5'])
+    return (len(prompt) / 3 * pi + 4000 * po) / 1e6
+
 def _api(prompt, model, timeout):
+    est = estimate(prompt, model)
+    with _LOCK:                       # concurrent calls cannot all pass the cap check before any of them is recorded
+        spent = api_spent()
+        if spent + _INFLIGHT[0] + est > CFG['api_cap']:
+            raise BudgetExceeded(f'API total ${spent:.2f} (+${_INFLIGHT[0]:.2f} in flight) + this call ~${est:.2f} > cap ${CFG["api_cap"]:.2f} ({_ledger()})')
+        _INFLIGHT[0] += est
+    try: return _api_call(prompt, model, timeout)
+    finally:
+        with _LOCK: _INFLIGHT[0] -= est
+
+def _api_call(prompt, model, timeout):
     import anthropic
-    with _LOCK:
-        if api_spent() >= CFG['api_cap']: raise BudgetExceeded(f'API total ${api_spent():.2f} >= cap ${CFG["api_cap"]:.2f} ({_ledger()})')
     kw = {'output_config': {'effort': CFG['effort']}} if CFG['effort'] else {}
     t0 = time.time()
     for label, key in _keys():
@@ -151,9 +168,10 @@ def _set_aside(label, why):
         if label not in _KEYS['dead']:
             _KEYS['dead'].add(label); print(f'[llm] API key {label} set aside: {why}; trying the next key', flush=True)
 
-def llm(prompt, step, timeout=600, retries=4, model=None, text=False):
+def llm(prompt, step, timeout=600, retries=4, model=None, text=False, keys=()):
     """-> (parsed JSON object, cost); text=True -> (reply text, cost) for free-form output (handoff documents). Raises LLMError after retries (a failed call never looks like an empty result,
-    so watermarks never move past unprocessed messages) and BudgetExceeded once the process budget is used up."""
+    so watermarks never move past unprocessed messages) and BudgetExceeded once the process budget is used up.
+    A reply with no JSON object, or without one of `keys` at the top level, is a failed attempt (retried), never {}."""
     model = CFG['force_model'] or model or CFG['model']; last = ''; attempt = -1
     while attempt + 1 < retries:
         attempt += 1
@@ -173,8 +191,12 @@ def llm(prompt, step, timeout=600, retries=4, model=None, text=False):
             if txt.strip(): return txt.strip(), cost
             last = 'empty reply'; continue
         m = re.search(r'\{[\s\S]*\}', txt)
-        try: return (json.loads(m.group(0)) if m else {}), cost
-        except json.JSONDecodeError: last = 'unparseable JSON: ' + txt[:200]
+        if not m: last = 'no JSON object in reply: ' + txt[:200]; continue
+        try: obj = json.loads(m.group(0))
+        except json.JSONDecodeError: last = 'unparseable JSON: ' + txt[:200]; continue
+        missing = [k for k in keys if not isinstance(obj, dict) or k not in obj]
+        if missing: last = f'reply without {missing}: ' + txt[:200]; continue
+        return obj, cost
     raise LLMError(f'{step}: {last}')
 
 def norm(s): return re.sub(r'\s+', ' ', s or '').strip()

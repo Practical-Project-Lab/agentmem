@@ -312,7 +312,7 @@ def add_l1(eps, batch=12):
             items.append(f"## {e['episode_id']}\n요청: {L1['request'][:1500]}\n수정한 코드 파일: {', '.join(os.path.basename(f) for f in files) or '없음'}\n"
                          f"계획 문서만 수정(코드 아님): {', '.join(os.path.basename(f) for f in plans) or '없음'}\n"
                          f"검사: {'; '.join(checks[-5:]) or '없음'}\n마지막 응답: {L1['final_reply'][-1200:]}")
-        try: res, _ = llm(L1PROMPT.format(cats=', '.join(CATEGORIES), items='\n\n'.join(items)), 'episode_l1')
+        try: res, _ = llm(L1PROMPT.format(cats=', '.join(CATEGORIES), items='\n\n'.join(items)), 'episode_l1', keys=('items',))
         except Exception as ex: print('L1 batch failed:', ex, file=sys.stderr); continue
         by = {it.get('id'): it for it in res.get('items', [])}
         for e in part:

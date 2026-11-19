@@ -56,16 +56,26 @@ def _chunks(rows, dense_mod=None, idx=None):
         return out + [missing[i:i + MAX_CHUNK] for i in range(0, len(missing), MAX_CHUNK)]
     return [rows[i:i + MAX_CHUNK] for i in range(0, len(rows), MAX_CHUNK)]
 
+def _compared(con, step):
+    """decisions already compared by a finished compete (a failed run marks nothing, so its decisions come back).
+    Created on first use: decisions of earlier runs count as compared, as the run number used to decide."""
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE name='compete_done'").fetchone():
+        con.execute('CREATE TABLE compete_done (decision_id TEXT PRIMARY KEY)')
+        con.execute('INSERT OR IGNORE INTO compete_done SELECT decision_id FROM decisions WHERE step < ?', (step,))
+    return {d for (d,) in con.execute('SELECT decision_id FROM compete_done')}
+
 def competing(con, step, dense_mod=None, idx=None, workers=4):
     st = {'calls': 0, 'groups': 0, 'replace_links': 0, 'duplicate_links': 0, 'conflict_issues': 0}
     calls, when = [], {}
+    done = _compared(con, step); compared = set()
     for (sc,) in con.execute("SELECT DISTINCT scope FROM decisions WHERE status='active'").fetchall():
         rows = con.execute("SELECT decision_id, scope, decided_at, decision FROM decisions WHERE status='active' AND scope=? ORDER BY decided_at", (sc,)).fetchall()
         if len(rows) < 2: continue
         when.update({d: at for d, _, at, _ in rows})
-        fresh = {d for (d,) in con.execute('SELECT decision_id FROM decisions WHERE step=? AND scope=?', (step, sc))}
+        fresh = {r[0] for r in rows} - done                   # not compared yet (this run, or a run that stopped)
+        compared |= {r[0] for r in rows}
         calls += [c for c in _chunks(rows, dense_mod, idx) if len(c) >= 2 and fresh & {r[0] for r in c}]
-    def one(rows): return llm(COMPETE.format(items='\n'.join(f'{d} [{s}] ({(at or "")[:10]}) {t}' for d, s, at, t in rows)), f'compete_s{step}')[0]
+    def one(rows): return llm(COMPETE.format(items='\n'.join(f'{d} [{s}] ({(at or "")[:10]}) {t}' for d, s, at, t in rows)), f'compete_s{step}', keys=('groups',))[0]
     groups = []
     with ThreadPoolExecutor(workers) as ex:
         for res in ex.map(one, calls): groups += [g for g in res.get('groups', []) if isinstance(g, dict)]
@@ -84,6 +94,7 @@ def competing(con, step, dense_mod=None, idx=None, workers=4):
             con.execute('INSERT INTO issues(kind,target,detail,created_at) VALUES (?,?,?,?)',
                         ('competing_actives', ','.join(ids), json.dumps({'topic': g.get('topic'), 'step': step}, ensure_ascii=False), now()))
             st['conflict_issues'] += 1
+    con.executemany('INSERT OR IGNORE INTO compete_done VALUES (?)', [(d,) for d in compared])   # only after every call returned
     con.commit(); return st
 
 def confirm(con, step, batch=40):
@@ -95,7 +106,7 @@ def confirm(con, step, batch=40):
     for i in range(0, len(rows), batch):
         part = rows[i:i + batch]
         res, _ = llm(CONFIRM.format(pairs='\n\n'.join(f'새 결정 {a}: {ad} (근거: "{aq}")\n이전 결정 {b}: {bd} (근거: "{bq}")'
-                                                      for a, b, ad, aq, bd, bq, _, _ in part)), f'confirm_s{step}')
+                                                      for a, b, ad, aq, bd, bq, _, _ in part)), f'confirm_s{step}', keys=('pairs',))
         verdict.update({(p.get('new'), p.get('old')): p.get('supersedes') for p in res.get('pairs', []) if isinstance(p, dict)})
     for a, b, _, _, _, _, at, bt in rows:
         if not at or not bt or parse(at) <= parse(bt): st['rejected_time_order'] += 1; status = 'rejected_time'

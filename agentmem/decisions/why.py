@@ -29,7 +29,7 @@ def window(con, sid, seq, before=8, after=4, cap=7000):
 def one(did, d, ctx):
     """LLM only (no database access: runs in worker threads)"""
     nctx = norm(ctx)
-    out, _ = llm(PROMPT.format(d=d, ctx=ctx), 'enrich_why')
+    out, _ = llm(PROMPT.format(d=d, ctx=ctx), 'enrich_why', keys=('reason',))
     ok = lambda qt: bool(norm(qt)) and len(norm(qt)) >= 6 and norm(qt) in nctx
     reason = out.get('reason') if out.get('reason') not in (None, 'null', '') and ok(out.get('reason_quote')) else None
     rej = [x for x in (out.get('rejected') or []) if isinstance(x, dict) and x.get('text') and ok(x.get('quote'))]
