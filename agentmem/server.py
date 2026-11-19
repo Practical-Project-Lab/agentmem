@@ -9,6 +9,8 @@ One server serves every project store (layout per_project: <data>/<project>/). A
 (search: filters.repo_id too; episodes / sessions by id: the store that holds the session). With one store the scope is
 only a filter, as before; with several, a request without scope gets 400 listing the projects.
 CFG['db' | 'ddb' | 'ep_idx' | 'dec_idx'] resolve to the store picked for the current request (thread-local).
+A running server notices what `agentmem update` did: new project stores, removed ones, and changed stores (dense indexes
+re-synced) are picked up by the next request (refresh(), at most every REFRESH_S seconds; at once for an unknown scope).
 """
 import json, os, re, sqlite3, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,8 +31,52 @@ class _Cfg(dict):
 
 CFG = _Cfg({'cfg': None, 'llm': True, 'log': None})
 
+REFRESH_S = 2.0                  # how often a request may look for new / changed stores on disk
+_refresh = {'at': 0.0, 'dense': None, 'dense_on': False}
+_lock = threading.Lock()
+
+def _sig(pc):
+    """changes whenever `agentmem update` wrote to the store (WAL writes touch the -wal file, not the db)"""
+    fs = [pc.p(x) for x in ('episodes.db', 'episodes.db-wal', 'decisions.db', 'decisions.db-wal', 'dense.pt')]
+    return tuple(os.stat(f).st_mtime_ns if os.path.exists(f) else 0 for f in fs)
+
+def _open(pc, D):
+    ddb = pc.p('decisions.db')
+    st = {'db': pc.p('episodes.db'), 'ddb': ddb if os.path.exists(ddb) else None, 'ep_idx': None, 'dec_idx': None, 'sig': None}
+    S.connect(st['db']).close()                                  # connect() also re-masks a store masked with older rules
+    if st['ddb']:
+        from .decisions import store as DS
+        DS.connect(st['ddb']).close()
+    if D is not None:
+        con = sqlite3.connect(st['db']); dcon = sqlite3.connect(st['ddb']) if st['ddb'] else None
+        st['ep_idx'] = D.Index(pc.p('dense.pt'), 'episodes').sync(D.episode_rows(con))
+        if dcon: st['dec_idx'] = D.Index(pc.p('dense.pt'), 'decisions').sync(D.decision_rows(dcon))
+        con.close(); dcon and dcon.close()
+    st['sig'] = _sig(pc)
+    return st
+
+def refresh(force=False):
+    """pick up stores an update created after the server started, drop removed ones, and reopen a store (its dense
+    indexes) when the update changed it. Runs at most every REFRESH_S seconds, from the request that picks a store."""
+    cfg = CFG['cfg']
+    if cfg is None or (not force and time.time() - _refresh['at'] < REFRESH_S): return
+    with _lock:
+        if not force and time.time() - _refresh['at'] < REFRESH_S: return
+        _refresh['at'] = time.time()
+        try: now = cfg.stores()
+        except OSError: return
+        changed = set(now) != set(STORES)
+        for name, pc in now.items():
+            st = STORES.get(name)
+            if st is None or st['sig'] != _sig(pc):
+                STORES[name] = _open(pc, _refresh['dense'])      # replaced whole: requests in flight keep the old dict
+        for name in [n for n in STORES if n not in now]: del STORES[name]
+        if changed: _where.clear()
+
 def select(name=None):
     """pick the store for this request"""
+    refresh()
+    if name and name not in STORES: refresh(force=True)          # created by an update a moment ago
     if name and name in STORES: _cur.name = name; return name
     if len(STORES) == 1: _cur.name = next(iter(STORES)); return _cur.name      # one store: scope stays a filter
     if not STORES: raise ApiError(503, 'INDEX_UNAVAILABLE', 'no project store yet: run agentmem update')
@@ -45,8 +91,16 @@ def current():
 _where = {}
 def locate(session_id):
     """pick the store that holds this session (episode / session lookups by id)"""
+    refresh()
     if len(STORES) <= 1 or not session_id: return select(None)
     if session_id not in _where:
+        for name, st in STORES.items():
+            con = sqlite3.connect(st['db'])
+            try: hit = con.execute('SELECT 1 FROM sessions WHERE session_id=?', (session_id,)).fetchone()
+            finally: con.close()
+            if hit: _where[session_id] = name; break
+    if session_id not in _where:
+        refresh(force=True)
         for name, st in STORES.items():
             con = sqlite3.connect(st['db'])
             try: hit = con.execute('SELECT 1 FROM sessions WHERE session_id=?', (session_id,)).fetchone()
@@ -448,15 +502,9 @@ def setup(cfg, llm_on=True, dense_on=True, log=True):
     from .config import setup_dense
     D = setup_dense(cfg) if dense_on else None
     if D is None: print('dense retrieval off (BM25 only)', flush=True)
-    for name, pc in cfg.stores().items():
-        ddb = pc.p('decisions.db')
-        st = STORES[name] = {'db': pc.p('episodes.db'), 'ddb': ddb if os.path.exists(ddb) else None, 'ep_idx': None, 'dec_idx': None}
-        S.connect(st['db']).close()
-        if D is not None:
-            con = sqlite3.connect(st['db']); dcon = sqlite3.connect(st['ddb']) if st['ddb'] else None
-            st['ep_idx'] = D.Index(pc.p('dense.pt'), 'episodes').sync(D.episode_rows(con))
-            if dcon: st['dec_idx'] = D.Index(pc.p('dense.pt'), 'decisions').sync(D.decision_rows(dcon))
-            con.close(); dcon and dcon.close()
+    _refresh.update(dense=D, at=0.0)
+    for name, pc in cfg.stores().items(): STORES[name] = _open(pc, D)
+    _refresh['at'] = time.time()
 
 def serve(cfg, host=None, port=None, llm_on=True, dense_on=True, log=True):
     host = host or cfg['server']['host']; port = port or cfg['server']['port']

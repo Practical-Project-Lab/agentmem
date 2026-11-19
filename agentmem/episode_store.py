@@ -8,6 +8,7 @@ import os, base64, json, sqlite3, time
 from concurrent.futures import ThreadPoolExecutor
 
 from . import episodes as EP
+from .mask import MASK_VERSION, mask, mask_json
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY, agent TEXT, repo_id TEXT, transcript_path TEXT,
@@ -25,13 +26,31 @@ CREATE TABLE IF NOT EXISTS modifications (episode_id TEXT, idx INTEGER, seq INTE
 CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(episode_id UNINDEXED, request, final_reply, summary, files, tools,
   tokenize='trigram');
 CREATE TABLE IF NOT EXISTS ingest_state (transcript_path TEXT PRIMARY KEY, raw_hash TEXT, session_id TEXT, ingested_at TEXT);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
 def connect(path):
     if os.path.dirname(path): os.makedirs(os.path.dirname(path), exist_ok=True)
     con = sqlite3.connect(path, check_same_thread=False, timeout=30)
     if 'symbols' in [r[1] for r in con.execute('PRAGMA table_info(episodes)')]: _migrate_no_ast(con)
-    con.executescript(SCHEMA); return con
+    con.executescript(SCHEMA); remask(con); return con
+
+def remask(con):
+    """stores masked with older rules (agentmem/mask.py MASK_VERSION) are masked again in place: episodes whose transcript
+    did not change are never rebuilt, and rebuilding would also drop their LLM summaries. -> True when it ran"""
+    r = con.execute("SELECT value FROM meta WHERE key='mask_version'").fetchone()
+    if r and int(r[0]) >= MASK_VERSION: return False
+    if con.execute('SELECT 1 FROM episodes LIMIT 1').fetchone():
+        for eid, req, rep, summ, body in con.execute('SELECT episode_id, request, final_reply, summary, body FROM episodes').fetchall():
+            req, rep, summ = mask(req or ''), mask(rep or ''), summ and mask(summ)
+            con.execute('UPDATE episodes SET request=?, final_reply=?, summary=?, body=? WHERE episode_id=?', (req, rep, summ, mask_json(body), eid))
+            con.execute('UPDATE episodes_fts SET request=?, final_reply=?, summary=? WHERE episode_id=?', (req, rep, summ or '', eid))
+        for rid, inp, content in con.execute('SELECT rowid, input, content FROM tool_calls').fetchall():
+            con.execute('UPDATE tool_calls SET input=?, content=? WHERE rowid=?', (mask_json(inp), content and mask(content), rid))
+        for rid, cmd, err in con.execute('SELECT rowid, command, error FROM modifications').fetchall():
+            con.execute('UPDATE modifications SET command=?, error=? WHERE rowid=?', (cmd and mask(cmd), err and mask(err), rid))
+    con.execute("INSERT OR REPLACE INTO meta VALUES ('mask_version', ?)", (str(MASK_VERSION),)); con.commit()
+    return True
 
 def _migrate_no_ast(con):
     """older stores: drop the AST table, the symbols column and rebuild the FTS index without it"""

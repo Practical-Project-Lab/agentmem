@@ -31,9 +31,19 @@ DEFAULT = {
     'server': {'host': '127.0.0.1', 'port': 8765, 'log': True},
 }
 
-def folder(name):
-    """project name -> folder name (owner/repo -> owner__repo; anything unsafe -> _)"""
+def legacy_folder(name):
+    """folder names before the collision fix: owner/repo -> owner__repo, anything unsafe -> _ (not one-to-one:
+    owner__repo and "a b" / a_b got the same folders as owner/repo and a_b)"""
     return re.sub(r'[^\w.\-]+', '_', (name or 'unknown').replace('/', '__')).strip('._') or 'unknown'
+
+def folder(name):
+    """project name -> folder name, one-to-one. A name that maps back from its readable form keeps it (owner/repo ->
+    owner__repo, todoapp -> todoapp); any other name gets a hash of the exact name (owner__repo -> owner__repo~1a2b3c4d,
+    "a b" -> a_b~...). Readable folders never contain "~", so the two kinds cannot collide either."""
+    import hashlib
+    name = name or 'unknown'; base = legacy_folder(name)
+    if base.replace('__', '/') == name: return base
+    return f"{base}~{hashlib.sha256(name.encode()).hexdigest()[:8]}"
 
 class Config(dict):
     path = None
@@ -52,14 +62,33 @@ class Config(dict):
         c = Config(copy.deepcopy(dict(self))); c.path = self.path; c.project = name
         c['data']['root'] = self.root(); c['data']['dir'] = self.root(folder(name))   # created on first write
         return c
-    def stores(self):
-        """{project name: per-project config} for every project folder that holds a store; layout single -> {'': self}"""
-        if not self.per_project: return {'': self}
-        names = {folder(p['name']): p['name'] for p in self['projects']}
+    def known(self):
+        """project names: [[projects]] and every name routes.json assigned"""
+        names = [p['name'] for p in self['projects']]
         routes = self.root('routes.json')
         if os.path.exists(routes):
             import json
-            names.update({folder(n): n for n in json.load(open(routes)).values()})
+            names += [n for n in json.load(open(routes)).values() if n]
+        return list(dict.fromkeys(names))
+    def migrate_folders(self, log=print):
+        """stores written under legacy_folder() names: move each to its folder() name. A legacy folder that two known
+        projects shared holds both projects' data, so it is left alone and reported (-> list of such folders)."""
+        if not self.per_project: return []
+        names = self.known(); shared = []
+        for n in names:
+            old, new = legacy_folder(n), folder(n)
+            if old == new or not os.path.isdir(self.root(old)) or os.path.exists(self.root(new)): continue
+            owners = [m for m in names if legacy_folder(m) == old]
+            if len(owners) > 1 or any(folder(m) == old for m in names):
+                if old not in shared: shared.append(old); log(f'warning: {self.root(old)} holds several projects ({", ".join(sorted(owners))}); '
+                                                              'it is kept as is, new data goes to one folder per project')
+                continue
+            os.rename(self.root(old), self.root(new)); log(f'moved {self.root(old)} -> {self.root(new)} (project {n!r})')
+        return shared
+    def stores(self):
+        """{project name: per-project config} for every project folder that holds a store; layout single -> {'': self}"""
+        if not self.per_project: return {'': self}
+        names = {folder(n): n for n in self.known()}
         out = {}
         for d in (sorted(os.listdir(self.root())) if os.path.isdir(self.root()) else []):
             if d.startswith('_'): continue              # _single_backup etc.

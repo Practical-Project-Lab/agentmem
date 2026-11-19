@@ -17,7 +17,7 @@
 ## 1. ingest: 세션과 프로젝트
 - transcript 형식은 자동으로 알아내요: Claude Code(`type: user|assistant`), omp(`type: message`, `session`, `compaction`, `model_change`), pi(omp와 같은 항목의 `id`/`parentId` 트리), Codex(`{timestamp, type, payload}` 줄: `session_meta`, `response_item`, `event_msg`). Codex는 사용자가 친 메시지(`event_msg user_message`, 최신 형식은 `item_completed`의 `UserMessage`)만 요청으로 보고, AGENTS.md·환경 정보처럼 끼워 넣는 메시지와 Codex가 스스로 띄운 서브에이전트 세션은 빼요.
 - 결정 추출에 쓰는 메시지는 사람이 읽는 텍스트만이에요. 도구 호출·결과, `isMeta`, 사이드체인, compaction 요약, 하네스가 넣은 메시지(`<command-`, `<task-notification>` 등)는 빼고, `<system-reminder>`는 지워요. 2만 자가 넘는 메시지는 앞 2천 자만 써요.
-- 저장 전에 비밀값 패턴(API 키, GitHub·HF 토큰, AWS 키, 개인 키, `password=` 등)을 가려요.
+- 저장 전에 비밀값 패턴(API 키, GitHub·HF 토큰, AWS 키, 개인 키, `password=`, `--password 값`, Bearer 토큰, URL 속 비밀번호 등)을 가려요. 구조화된 도구 입력은 필드 이름(password, token, secret, api_key …)으로도 가려요. 규칙이 바뀌면(`agentmem/mask.py`의 `MASK_VERSION`) 저장소를 열 때 이미 저장된 메시지·결정·에피소드를 그 자리에서 다시 가려요. 다시 가린 메시지는 새 규칙으로 읽은 transcript와 같아서 되감기(rewind)가 일어나지 않아요.
 - **scope(프로젝트)** 는 세션의 작업 폴더(`cwd`)로 정해요. `[[projects]]`의 `match` 순서대로 맞춰 보고, 없으면 `scope.fallback`을 따라요. 한 번 정한 세션의 scope는 바뀌지 않아요.
 - 기본 레이아웃(`[data] layout = "per_project"`)에서는 이 판정을 단계 1보다 먼저 해서 transcript를 프로젝트로 나누고(`data/routes.json`), 아홉 단계를 프로젝트마다 `data/<프로젝트>/` 저장소에서 따로 돌려요. 그래서 아래 단계의 비교(추출 때 보는 활성 결정, compete, dedup)는 모두 한 프로젝트 안에서만 일어나요.
   - 연구 프로토타입은 창(window)마다 LLM이 프로젝트를 골랐어요. 실제 사용에서는 작업 폴더가 거의 항상 프로젝트를 알려 줘서 규칙으로 바꿨어요. 작업 폴더가 없거나 섞여 있으면 `fallback = "llm"`을 쓰면 돼요(세션당 1번 호출).
