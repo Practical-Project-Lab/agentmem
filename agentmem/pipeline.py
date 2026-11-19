@@ -158,6 +158,9 @@ def _status(cfg):
     return out
 
 # ---------------------------------------------------------------- single folder -> one folder per project
+REPO_CACHES = ('documents', 'doc_sections', 'doc_fts', 'decision_docs', 'decision_docs_none', 'commits', 'commit_files',
+               'decision_code', 'code_state', 'gh_items', 'commit_prs', 'commit_prs_checked', 'decision_links', 'gh_state')
+
 def split(cfg, log=print):
     """move a single-layout store (<data>/decisions.db, episodes.db) into <data>/<project>/. The original files go to
     <data>/_single_backup/. Links / conflicts / duplicate pairs between decisions of different projects are dropped;
@@ -188,6 +191,13 @@ def split(cfg, log=print):
           DELETE FROM decision_files WHERE decision_id NOT IN (SELECT decision_id FROM decisions);
         """.replace(':p', "'" + (name or '').replace("'", "''") + "'"))
         keep = {d for (d,) in con.execute('SELECT decision_id FROM decisions')}
+        # tables added later (repository caches, compete_done, ...) must not carry another project's rows either:
+        # repository caches are dropped (rebuilt per project by the next update); any other table keyed by decision_id
+        # keeps only this project's decisions
+        for t in REPO_CACHES: con.execute(f'DROP TABLE IF EXISTS "{t}"')
+        for (t,) in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE '%fts%' AND name NOT LIKE 'sqlite_%'").fetchall():
+            if t != 'decisions' and 'decision_id' in [c[1] for c in con.execute(f'PRAGMA table_info("{t}")')]:
+                con.execute(f'DELETE FROM "{t}" WHERE decision_id NOT IN (SELECT decision_id FROM decisions)')
         for iid, target in con.execute('SELECT id, target FROM issues').fetchall():
             if not set((target or '').split(',')) <= keep: con.execute('DELETE FROM issues WHERE id=?', (iid,))
         con.commit(); con.execute('VACUUM'); out[name] = {'sessions': con.execute('SELECT count(*) FROM sessions').fetchone()[0],

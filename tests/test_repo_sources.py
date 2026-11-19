@@ -79,6 +79,12 @@ class Repo(unittest.TestCase):
             DOCS.llm = lambda p, s_, **k: ({'items': []}, 0.0)                                            # silent on the section
             self.assertEqual(DOCS.run(self.con, self.pc, log=lambda *a: None)['unanswered'], 1)
             DOCS.llm = fake; DOCS.run(self.con, self.pc, log=lambda *a: None)
+            # the section changes and its new text is not judged (failed call): the old judgment is not shown with it
+            commit(self.repo, {'docs/SPEC.md': '# todoapp\n\n## 저장소\n저장소는 Postgres 서버를 쓴다. 이제 MySQL도 지원한다.\n'}, 'docs2', '2026-03-22T10:00:00Z')
+            DOCS.llm = lambda p, s_, **k: ({'oops': 1}, 0.0)
+            DOCS.run(self.con, self.pc, log=lambda *a: None)
+            self.assertEqual(DOCS.docs_of(self.con, 'D-001'), [])
+            DOCS.llm = fake
             commit(self.repo, {'docs/SPEC.md': '# todoapp\n\n## 저장소\n저장소는 Postgres 서버를 쓴다. 테스트는 pytest-postgresql.\n'}, 'docs', '2026-03-21T10:00:00Z')
             DOCS.llm = lambda p, s, **k: ({'items': [{'decision': 'D-001', 'section': s_, 'relation': 'agrees', 'note': '같다'} for s_ in sec(p)]}, 0.0)
             st = DOCS.run(self.con, self.pc, log=lambda *a: None)

@@ -75,6 +75,14 @@ class Split(unittest.TestCase):
             con.execute("INSERT INTO links VALUES ('decision','D-002','decision','D-001','supersedes','t','confirmed',NULL)")
             con.execute("INSERT INTO links VALUES ('decision','D-003','decision','D-001','supersedes','t','confirmed',NULL)")   # across projects
             con.execute("INSERT INTO issues(kind,target,detail,state) VALUES ('competing_actives','D-001,D-003','{}','open')")
+            from agentmem import docs as DOCS, code as CODE, github as GH
+            DOCS.ensure(con); CODE.ensure(con); GH.ensure(con)                       # repository caches of the other project
+            con.execute("INSERT INTO doc_sections VALUES ('beta.md#0','beta.md',0,'beta','beta 비밀 문서','h')")
+            con.execute("INSERT INTO doc_fts VALUES ('beta.md#0','beta','beta 비밀 문서')")
+            con.execute("INSERT INTO decision_docs VALUES ('D-003','beta.md#0','h','agrees','n','t')")
+            con.execute("INSERT INTO decision_code VALUES ('D-003','f','t','[]',NULL,'yes','h','t',NULL)")
+            con.execute("CREATE TABLE later_table (decision_id TEXT, x TEXT)")                # any table added later
+            con.executemany("INSERT INTO later_table VALUES (?, 'x')", [('D-001',), ('D-003',)])
             con.commit(); con.close()
             cfg = load(tmp, 'per_project')
             self.assertTrue(cfg.legacy_single())
@@ -85,6 +93,10 @@ class Split(unittest.TestCase):
             t = sqlite3.connect(cfg.for_project('todoapp').p('decisions.db'))
             self.assertEqual(t.execute('SELECT from_id, to_id FROM links').fetchall(), [('D-002', 'D-001')])   # cross-project link dropped
             self.assertEqual(t.execute('SELECT count(*) FROM issues').fetchone()[0], 0)
+            names = {n for (n,) in t.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertFalse(names & {'doc_sections', 'doc_fts', 'decision_docs', 'decision_code'})        # caches rebuilt per project
+            self.assertEqual(t.execute('SELECT decision_id FROM later_table').fetchall(), [('D-001',)])
+            self.assertNotIn(b'beta \xeb\xb9\x84\xeb\xb0\x80', open(cfg.for_project('todoapp').p('decisions.db'), 'rb').read())   # not even in free pages
             self.assertEqual(t.execute("SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'Postgres'").fetchone()[0] > 0, True)
             e = sqlite3.connect(cfg.for_project('team/notes').p('episodes.db'))
             self.assertEqual({r[0] for r in e.execute('SELECT DISTINCT repo_id FROM episodes')}, {'team/notes'})

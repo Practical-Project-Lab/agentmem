@@ -176,6 +176,7 @@ def docs_of(con, did):
     """[{path, heading, relation, note}] (contradicts first)"""
     try:
         rows = con.execute("""SELECT s.path, s.heading, d.relation, d.note FROM decision_docs d JOIN doc_sections s ON s.id=d.section_id
+                              AND s.hash=d.section_hash          -- a judgment of an older text of the section is not shown
                               WHERE d.decision_id=? ORDER BY d.relation='agrees', s.path, s.n""", (did,)).fetchall()
     except Exception: return []
     return [{'path': p, 'heading': h, 'relation': r, 'note': n} for p, h, r, n in rows]
