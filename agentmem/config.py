@@ -50,8 +50,7 @@ class Config(dict):
         """view of the config whose data dir is the project's folder (same object for layout = single)"""
         if not self.per_project: return self
         c = Config(copy.deepcopy(dict(self))); c.path = self.path; c.project = name
-        c['data']['root'] = self.root(); c['data']['dir'] = self.root(folder(name))
-        os.makedirs(c['data']['dir'], exist_ok=True)
+        c['data']['root'] = self.root(); c['data']['dir'] = self.root(folder(name))   # created on first write
         return c
     def stores(self):
         """{project name: per-project config} for every project folder that holds a store; layout single -> {'': self}"""
@@ -62,7 +61,7 @@ class Config(dict):
             import json
             names.update({folder(n): n for n in json.load(open(routes)).values()})
         out = {}
-        for d in sorted(os.listdir(self.root())):
+        for d in (sorted(os.listdir(self.root())) if os.path.isdir(self.root()) else []):
             if d.startswith('_'): continue              # _single_backup etc.
             if os.path.exists(self.root(d, 'decisions.db')) or os.path.exists(self.root(d, 'episodes.db')):
                 out[names.get(d, d)] = self.for_project(names.get(d, d))
@@ -95,8 +94,7 @@ def load(path='agentmem.toml'):
     if c['data']['layout'] not in ('per_project', 'single'): raise ValueError('data.layout must be per_project | single')
     if c['scope']['fallback'] not in ('cwd', 'llm', 'unknown'): raise ValueError('scope.fallback must be cwd | llm | unknown')
     if c['scope']['fallback'] == 'llm' and not c['projects']: raise ValueError('scope.fallback = "llm" needs [[projects]] with descriptions')
-    os.makedirs(c['data']['dir'], exist_ok=True)
-    return c
+    return c                           # folders are created on the first write (stores, logs, routes)
 
 def setup_llm(c):
     from . import llm

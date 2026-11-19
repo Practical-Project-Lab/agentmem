@@ -1,5 +1,5 @@
 """Decision store schema and transcript ingest (append-only messages with an extraction watermark per session)."""
-import hashlib, json, sqlite3
+import os, hashlib, json, sqlite3
 from ..llm import llm, now
 from .. import transcripts as T
 
@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS runs (step INTEGER PRIMARY KEY, started_at TEXT, fini
 """
 
 def connect(path):
+    if os.path.dirname(path): os.makedirs(os.path.dirname(path), exist_ok=True)
     con = sqlite3.connect(path, timeout=60, check_same_thread=False); con.executescript(SCHEMA); return con
 
 VOTE = """다음 대화가 어느 프로젝트에 관한 것인지 하나만 골라라. 어디에도 맞지 않으면 "unknown". JSON만 출력.
@@ -61,6 +62,35 @@ def scope_for(cfg, t):
     if cfg['scope']['fallback'] == 'llm' and t['messages']: return vote_scope(cfg, t['messages']), 'llm'
     return T.fallback_scope(cfg, t['cwd']), cfg['scope']['fallback']
 
+def rewind(con, sid, k):
+    """messages from seq k on are no longer in the conversation (the active branch changed). Drop them, mark the
+    decisions taken there 'abandoned', undo what they did (supersede links restore the replaced decision, duplicate
+    clusters and conflicts lose them), and move the extraction watermark back so the new messages are extracted.
+    -> number of decisions abandoned"""
+    for rid, content in con.execute('SELECT id, content FROM messages WHERE session_id=? AND seq>=?', (sid, k)).fetchall():
+        con.execute("INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', ?, ?)", (rid, content))
+    con.execute('DELETE FROM messages WHERE session_id=? AND seq>=?', (sid, k))
+    gone = [d for (d,) in con.execute("SELECT decision_id FROM decisions WHERE session_id=? AND msg_seq>=? AND status<>'abandoned'", (sid, k))]
+    for did in gone:
+        for (old,) in con.execute("SELECT to_id FROM links WHERE from_id=? AND kind='supersedes' AND status='confirmed'", (did,)).fetchall():
+            other = con.execute("""SELECT l.from_id FROM links l JOIN decisions d ON d.decision_id=l.from_id WHERE l.to_id=? AND l.from_id<>?
+                                     AND l.kind='supersedes' AND l.status='confirmed' AND d.status<>'abandoned' AND d.msg_seq IS NOT NULL
+                                     AND NOT (d.session_id=? AND d.msg_seq>=?) ORDER BY d.decided_at DESC LIMIT 1""", (old, did, sid, k)).fetchone()
+            if other:                         # still replaced, by a decision that stays: point at that one
+                con.execute("UPDATE decisions SET superseded_by=? WHERE decision_id=? AND superseded_by=?", (other[0], old, did))
+            else:
+                con.execute("UPDATE decisions SET status='active', superseded_by=NULL WHERE decision_id=? AND status='superseded'", (old,))
+        con.execute("DELETE FROM links WHERE (from_type='decision' AND from_id=?) OR (to_type='decision' AND to_id=?)", (did, did))
+        con.execute("UPDATE decisions SET status='abandoned', superseded_by=NULL WHERE decision_id=?", (did,))
+        con.execute('DELETE FROM decisions_fts WHERE decision_id=?', (did,))
+        con.execute('DELETE FROM dup_of WHERE decision_id=? OR canonical_id=?', (did, did))
+        con.execute('INSERT INTO ops_log(ts,op,target,detail) VALUES (?,?,?,?)', (now(), 'abandoned', did, f'session {sid} changed from message {k}'))
+    for iid, target in con.execute("SELECT id, target FROM issues WHERE state='open'").fetchall():
+        if set(gone) & set((target or '').split(',')): con.execute("UPDATE issues SET state='resolved_by_branch' WHERE id=?", (iid,))
+    con.execute('DELETE FROM windows WHERE session_id=? AND to_seq>=?', (sid, k))
+    con.execute('UPDATE sessions SET extracted_upto=min(extracted_upto, ?) WHERE session_id=?', (k - 1, sid))
+    return len(gone)
+
 def ingest(con, cfg, files, log=print, scope_of=None):
     """scope_of(path) -> project already decided by the router (per-project layout); else scope_for() here"""
     st = dict(new=0, changed=0, unchanged=0, empty=0, messages_added=0, scope_by={})
@@ -75,13 +105,17 @@ def ingest(con, cfg, files, log=print, scope_of=None):
         else: scope, how = scope_for(cfg, t)
         st['scope_by'][how] = st['scope_by'].get(how, 0) + 1
         st['changed' if row else 'new'] += 1
-        existing = con.execute('SELECT count(*) FROM messages WHERE session_id=?', (sid,)).fetchone()[0]
-        for i, (role, ts, x) in enumerate(msgs[existing:], start=existing):     # append-only: transcripts only grow
+        stored = con.execute('SELECT role, ts, content FROM messages WHERE session_id=? ORDER BY seq', (sid,)).fetchall()
+        k = next((i for i, (a, b) in enumerate(zip(stored, msgs)) if tuple(a) != tuple(b)), min(len(stored), len(msgs)))
+        if k < len(stored):                      # the conversation changed before its end (pi /tree, /fork): redo from k
+            st['rewound'] = st.get('rewound', 0) + 1; st['abandoned'] = st.get('abandoned', 0) + rewind(con, sid, k)
+        existing = k
+        for i, (role, ts, x) in enumerate(msgs[existing:], start=existing):     # transcripts usually only grow
             cur = con.execute('INSERT INTO messages(session_id,seq,role,ts,content) VALUES (?,?,?,?,?)', (sid, i, role, ts, x))
             con.execute('INSERT INTO messages_fts(rowid, content) VALUES (?,?)', (cur.lastrowid, x))
             st['messages_added'] += 1
         ts = [m[1] for m in msgs if m[1]]
         con.execute('INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?)',
-                    (sid, scope, t['title'], min(ts) if ts else None, max(ts) if ts else None, now(), f, h, len(msgs), row[1] if row else -1))
+                    (sid, scope, t['title'], min(ts) if ts else None, max(ts) if ts else None, now(), f, h, len(msgs), min(row[1], k - 1) if row else -1))
         con.commit()
     return st

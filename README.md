@@ -61,6 +61,8 @@ agentmem serve                    # http://127.0.0.1:8765
 
 `agentmem update`는 주기적으로(예: cron, 세션 종료 훅) 다시 돌리면 돼요. 바뀐 transcript의 새 메시지만 처리해요.
 
+**pi를 쓴다면:** `agentmem init --agent pi`로 설정과 프로젝트를 만들고, `--extension`으로 pi 확장까지 넣으면 pi를 쓰는 동안 저절로 갱신돼요. 자세한 건 [`docs/PI.md`](docs/PI.md). 확장 없이 `agentmem watch`로도 돼요.
+
 ### 설정 예시
 
 ```toml

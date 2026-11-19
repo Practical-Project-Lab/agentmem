@@ -4,7 +4,7 @@ tables : sessions, episodes, tool_calls (L3), modifications, episodes_fts (FTS5 
 (stores built before the AST removal are migrated on connect: the ast table and the symbols column are dropped)
 ingest(): transcripts whose content hash changed are rebuilt (a session that grew is replaced as a whole).
 """
-import base64, json, sqlite3, time
+import os, base64, json, sqlite3, time
 from concurrent.futures import ThreadPoolExecutor
 
 from . import episodes as EP
@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS ingest_state (transcript_path TEXT PRIMARY KEY, raw_h
 """
 
 def connect(path):
+    if os.path.dirname(path): os.makedirs(os.path.dirname(path), exist_ok=True)
     con = sqlite3.connect(path, check_same_thread=False, timeout=30)
     if 'symbols' in [r[1] for r in con.execute('PRAGMA table_info(episodes)')]: _migrate_no_ast(con)
     con.executescript(SCHEMA); return con
