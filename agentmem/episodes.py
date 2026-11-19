@@ -309,18 +309,6 @@ def _patch_files(patch):
         out.append((m.group(2).strip(), m.group(1).lower(), body))
     return out
 
-def _as_patch(changes):
-    """FileChange / patch_apply_end changes {path: {type, unified_diff | content}} -> apply_patch text (one section per
-    file), so recorded edits look like the agent's own apply_patch calls (repository checks read the + lines per file)"""
-    out = ['*** Begin Patch']
-    for path, ch in (changes or {}).items():
-        ch = ch if isinstance(ch, dict) else {}
-        op = {'add': 'Add', 'delete': 'Delete'}.get(ch.get('type'), 'Update')
-        body = ch.get('unified_diff') or ''
-        if not body and ch.get('content'): body = '\n'.join('+' + l for l in str(ch['content']).splitlines())
-        out += [f'*** {op} File: {path}', body]
-    return '\n'.join(out + ['*** End Patch'])
-
 def codex_subagent(lines):
     """a session Codex started for itself (session_meta.source = {"subagent": ...}, e.g. guardian review): not the user's"""
     meta = next((d.get('payload') for d in lines if d.get('type') == 'session_meta' and isinstance(d.get('payload'), dict)), {}) or {}
@@ -419,7 +407,6 @@ def build_codex(lines, sid):
                               'diff': diff, 'snippet': None})
     def recorded_patch(seq, ts, changes, ok, err):
         """an edit Codex recorded without a visible apply_patch call (FileChange item, code-mode patch_apply_end)"""
-        cur['L3'].append(_l3(seq, ts, 'apply_patch', {'patch': _as_patch(changes), 'recorded_by': 'codex'}, err or '', not ok))
         for path, ch in (changes or {}).items():
             ch = ch if isinstance(ch, dict) else {}
             mod(seq, ts, path, ch.get('type') or 'update', ok, ch.get('unified_diff') or ch.get('content'), err)
@@ -473,8 +460,7 @@ def build_codex(lines, sid):
         if ev(d) == 'patch_apply_end':
             c = pending.get(p.get('call_id'))                      # the apply_patch call it reports on (its output may come later)
             if c is None:
-                c = next(((x['tool'], x['input'], x['ts'], x['seq']) for x in reversed(cur['L3']) if x['tool'] == 'apply_patch'
-                          and x['input'].get('recorded_by') != 'codex'), None)
+                c = next(((x['tool'], x['input'], x['ts'], x['seq']) for x in reversed(cur['L3']) if x['tool'] == 'apply_patch'), None)
             ok = bool(p.get('success', True))
             if c and c[0] == 'apply_patch':
                 for path, ch in (p.get('changes') or {}).items():

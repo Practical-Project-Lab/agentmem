@@ -156,15 +156,6 @@ class ReviewFixes(unittest.TestCase):
         self.write(rows); eps = self.episodes()
         self.assertEqual([(e['turns']['interrupts'], e['messages']['L1']['final_reply']) for e in eps], [(1, ''), (0, 'todo.py만 정리했습니다.')])
 
-    def test_p2_file_change_links_to_a_call(self):
-        """typed FileChange edits get an apply_patch tool call at the same seq (the repository check joins on it)"""
-        out = EP.build(G3, with_session=True); e = out['episodes'][0]
-        m = next(x for x in e['modifications'] if x['kind'] == 'edit')
-        call = next(x for x in e['messages']['L3']['items'] if x['seq'] == m['seq'])
-        self.assertEqual(call['tool'], 'apply_patch')
-        self.assertIn('*** Update File: /work/notes/notes.py', call['input']['patch'])
-        self.assertIn('+    return [n for n in NOTES if q.lower() in n.lower()]', call['input']['patch'])
-
     def test_internal_turns_are_not_requests(self):
         """a turn Codex starts itself (only injected response_item input) and the model-input copy of a typed request"""
         ts = lambda t: _L(t, 'event_msg', {'type': 'task_started'})
