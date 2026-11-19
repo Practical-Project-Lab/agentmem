@@ -73,7 +73,12 @@ def rewind(con, sid, k):
     gone = [d for (d,) in con.execute("SELECT decision_id FROM decisions WHERE session_id=? AND msg_seq>=? AND status<>'abandoned'", (sid, k))]
     for did in gone:
         for (old,) in con.execute("SELECT to_id FROM links WHERE from_id=? AND kind='supersedes' AND status='confirmed'", (did,)).fetchall():
-            if not con.execute("SELECT 1 FROM links WHERE to_id=? AND from_id<>? AND kind='supersedes' AND status='confirmed'", (old, did)).fetchone():
+            other = con.execute("""SELECT l.from_id FROM links l JOIN decisions d ON d.decision_id=l.from_id WHERE l.to_id=? AND l.from_id<>?
+                                     AND l.kind='supersedes' AND l.status='confirmed' AND d.status<>'abandoned' AND d.msg_seq IS NOT NULL
+                                     AND NOT (d.session_id=? AND d.msg_seq>=?) ORDER BY d.decided_at DESC LIMIT 1""", (old, did, sid, k)).fetchone()
+            if other:                         # still replaced, by a decision that stays: point at that one
+                con.execute("UPDATE decisions SET superseded_by=? WHERE decision_id=? AND superseded_by=?", (other[0], old, did))
+            else:
                 con.execute("UPDATE decisions SET status='active', superseded_by=NULL WHERE decision_id=? AND status='superseded'", (old,))
         con.execute("DELETE FROM links WHERE (from_type='decision' AND from_id=?) OR (to_type='decision' AND to_id=?)", (did, did))
         con.execute("UPDATE decisions SET status='abandoned', superseded_by=NULL WHERE decision_id=?", (did,))

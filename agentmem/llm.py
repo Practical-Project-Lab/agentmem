@@ -40,10 +40,10 @@ def configure(**kw):
     for k, e in env.items():
         if os.environ.get(e): CFG[k] = os.environ[e] if k in ('backend', 'api_keys_file', 'force_model') else float(os.environ[e])
     if CFG['backend'] not in ('cli', 'api'): raise ValueError('llm backend must be cli or api')
-    os.makedirs(CFG['data_dir'], exist_ok=True)
     _KEYS.update(list=None, dead=set(), clients={})
 
 def _log(rec):
+    os.makedirs(CFG['data_dir'], exist_ok=True)
     with _LOCK, open(os.path.join(CFG['data_dir'], 'llm_calls.jsonl'), 'a') as f: f.write(json.dumps(rec, ensure_ascii=False) + '\n')
 
 def _run(cmd, prompt, timeout):
@@ -137,6 +137,7 @@ def _api(prompt, model, timeout):
         except (anthropic.RateLimitError, anthropic.APIStatusError, anthropic.APIConnectionError) as e:
             return '', 0.0, int(1000 * (time.time() - t0)), f'{type(e).__name__}: {str(e)[:200]}'
         cost = cost_of(model, m.usage)
+        os.makedirs(os.path.dirname(_ledger()) or '.', exist_ok=True)
         with _LOCK, open(_ledger(), 'a') as f: f.write(json.dumps({'t': now(), 'model': model, 'cost': cost, 'key': label}) + '\n')
         if m.stop_reason == 'refusal':
             cat = getattr(getattr(m, 'stop_details', None), 'category', None)

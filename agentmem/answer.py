@@ -52,6 +52,7 @@ def chain(con, did, pending=False):
     while True:
         r = con.execute('SELECT status, superseded_by FROM decisions WHERE decision_id=?', (path[-1],)).fetchone()
         nxt = r[1] if r and r[0] == 'superseded' and r[1] else None
+        if nxt and (con.execute('SELECT status FROM decisions WHERE decision_id=?', (nxt,)).fetchone() or ['abandoned'])[0] == 'abandoned': nxt = None
         if nxt is None and pending:
             p = con.execute("""SELECT l.from_id FROM links l JOIN decisions d ON d.decision_id=l.from_id
                                WHERE l.kind='supersedes' AND l.status='pending' AND l.to_id=? ORDER BY d.decided_at DESC LIMIT 1""", (path[-1],)).fetchone()
@@ -271,7 +272,7 @@ def by_file(con, fname, q=None, window_dist=2, limit=20):
     if not _has(con, 'decision_files'): raise RuntimeError('run decision_files.py first')
     base = fname.split('/')[-1].lower()
     rows = con.execute("""SELECT df.decision_id, df.file, df.source, df.weight, df.dist, d.decided_at FROM decision_files df
-                          JOIN decisions d USING(decision_id) WHERE df.basename=?""", (base,)).fetchall()
+                          JOIN decisions d USING(decision_id) WHERE df.basename=? AND coalesce(d.status,'')<>'abandoned'""", (base,)).fetchall()
     if '/' in fname: rows = [r for r in rows if r[1].lower().endswith(fname.lower().lstrip('./')) or r[1].lower() == base]
     rel = {}
     if q:

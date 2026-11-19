@@ -24,7 +24,7 @@ def files(text):
 
 def build(con, econ=None):
     con.execute('DELETE FROM decision_files')
-    rows = con.execute("SELECT decision_id, decision, coalesce(reason,''), coalesce(quote,''), session_id, msg_seq, decided_at FROM decisions").fetchall()
+    rows = con.execute("SELECT decision_id, decision, coalesce(reason,''), coalesce(quote,''), session_id, msg_seq, decided_at FROM decisions WHERE coalesce(status,'')<>'abandoned'").fetchall()
     ins = []
     for did, d, r, q, sid, seq, at in rows:
         seen = {}

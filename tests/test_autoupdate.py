@@ -88,8 +88,23 @@ class ReviewFixes(unittest.TestCase):
         self.assertEqual(len(calls), 2); self.assertEqual(len(out), 2)              # the late request got its pass
         self.assertFalse(os.path.exists(self.cfg.root('.update.pending')))
 
+    def test_late_full_request_is_not_shrunk(self):          # re-review: holder ran --only ingest, pi asked for everything
+        from contextlib import contextmanager
+        real, calls, fired = AU.lock, [], []
+        @contextmanager
+        def late(cfg):
+            with real(cfg):
+                yield
+                if not fired: fired.append(1); self.assertIsNone(AU.run(cfg, None, if_idle=True, log=lambda *a: None))
+        saved = P.update; P.update = lambda c, st, log: (calls.append(st), (len(calls), {'total': {}}))[1]; AU.lock = late
+        try: AU.run(self.cfg, ['ingest'], log=lambda *a: None)
+        finally: P.update = saved; AU.lock = real
+        self.assertEqual(calls, [['ingest'], None])                                    # second pass: every stage
+        AU._leave_note(self.cfg, ['ingest']); AU._leave_note(self.cfg, ['files'])      # two requests merge
+        self.assertEqual(AU._take_note(self.cfg), ['files', 'ingest'])
+
     def test_requester_takes_over_a_finished_holder(self):
-        open(self.cfg.root('.update.pending'), 'w').write('x')                     # a note left by an earlier request
+        AU._leave_note(self.cfg, ['ingest'])                                       # a note left by an earlier request
         calls = []; saved = P.update; P.update = lambda c, st, log: (calls.append(st), (1, {'total': {}}))[1]
         try: out = AU.run(self.cfg, ['ingest'], if_idle=True, log=lambda *a: None)
         finally: P.update = saved
@@ -98,7 +113,7 @@ class ReviewFixes(unittest.TestCase):
     def test_plan_is_read_only(self):
         r = cli(self.home, '-c', self.path, 'update', '--plan', '--if-idle', '--only', 'ingest')
         self.assertEqual(r.returncode, 0, r.stderr); self.assertIn('new_or_changed', r.stdout)
-        self.assertEqual([os.path.join(d, f) for d, _, fs in os.walk(self.cfg.root()) for f in fs if '.db' in f], [])  # nothing written
+        self.assertFalse(os.path.exists(self.cfg.root()))                                                   # nothing written, not even the folder
         self.assertNotEqual(cli(self.home, '-c', self.path, 'update', '--if-idle', '--only', 'nope').returncode, 0)
 
     def test_emoji_and_korean_paths(self):

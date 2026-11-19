@@ -43,7 +43,7 @@ def route(cfg, files, llm_ok=True, log=print):
                 name, _ = DS.scope_for(cfg, t); routes[f] = name; changed = True
         groups.setdefault(name, []).append(f)
     if changed and llm_ok:
-        tmp = cfg.root('routes.json.tmp'); json.dump(routes, open(tmp, 'w'), ensure_ascii=False, indent=0); os.replace(tmp, cfg.root('routes.json'))
+        os.makedirs(cfg.root(), exist_ok=True); tmp = cfg.root('routes.json.tmp'); json.dump(routes, open(tmp, 'w'), ensure_ascii=False, indent=0); os.replace(tmp, cfg.root('routes.json'))
     return groups
 
 def _check_layout(cfg):

@@ -129,6 +129,20 @@ class PiBranchSwitch(unittest.TestCase):
             self.assertEqual(con.execute("SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'SQLite'").fetchone()[0], 0)
             self.assertEqual(con.execute("SELECT count(*) FROM links").fetchone()[0], 0)
             self.assertEqual(DS.ingest(con, cfg, [f], log=lambda *x: None).get('rewound'), None)   # unchanged file: nothing
+            # D-001 replaced twice: by D-003 (stays, other session) and D-004 (current link, on the branch about to go)
+            con.execute("INSERT INTO sessions(session_id, project, extracted_upto) VALUES ('other', 'todoapp', 5)")
+            con.execute("INSERT INTO decisions(decision_id,session_id,decision,msg_seq,decided_at,status,scope) VALUES ('D-003','other','저장소는 MySQL',0,'2026-03-08T09:01:00Z','active','todoapp')")
+            con.execute("INSERT INTO decisions(decision_id,session_id,decision,msg_seq,decided_at,status,scope) VALUES ('D-004',?,'저장소는 Postgres',1,'2026-03-08T09:05:00Z','active','todoapp')", (sid,))
+            con.execute("UPDATE decisions SET status='superseded', superseded_by='D-004' WHERE decision_id='D-001'")
+            con.execute("INSERT INTO links VALUES ('decision','D-003','decision','D-001','supersedes','extractor','confirmed',NULL)")
+            con.execute("INSERT INTO links VALUES ('decision','D-004','decision','D-001','supersedes','extractor','confirmed',NULL)")
+            con.execute("INSERT INTO decision_files VALUES ('D-004','/work/todoapp/db.py','db.py','edit_after',4,0)"); con.commit()
+            write(head + a)                                            # back to the first branch: D-004 goes
+            DS.ingest(con, cfg, [f], log=lambda *x: None)
+            from agentmem import answer as Q
+            self.assertEqual(dict(con.execute("SELECT decision_id, status FROM decisions WHERE decision_id IN ('D-001','D-004')")), {'D-001': 'superseded', 'D-004': 'abandoned'})
+            self.assertEqual(Q.chain(con, 'D-001'), ['D-001', 'D-003'])                          # follows the one that stays
+            self.assertEqual(Q.by_file(con, 'db.py'), [])                                         # abandoned not shown
         finally: con.close(); shutil.rmtree(tmp)
 
 if __name__ == '__main__':

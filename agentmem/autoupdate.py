@@ -44,33 +44,64 @@ def lock(cfg):
         try: fcntl.flock(fh, fcntl.LOCK_UN)
         finally: fh.close()
 
+# the note a busy request leaves: {"stages": null (every stage) | [names], "at": ...}; requests merge into one note
+def _merge(a, b):
+    """stages that cover both requests (None = every stage)"""
+    return None if a is None or b is None else sorted(set(a) | set(b))
+
+@contextmanager
+def _note_lock(cfg):
+    os.makedirs(cfg.root(), exist_ok=True); fh = open(cfg.root('.update.pending.lock'), 'a+')
+    try: fcntl.flock(fh, fcntl.LOCK_EX); yield
+    finally: fcntl.flock(fh, fcntl.LOCK_UN); fh.close()
+
+def _leave_note(cfg, stages):
+    with _note_lock(cfg):
+        p = cfg.root('.update.pending'); prev = _read(p)
+        merged = stages if prev is False else _merge(prev, stages)
+        tmp = p + '.tmp'; json.dump({'stages': merged, 'at': time.strftime('%Y-%m-%dT%H:%M:%S')}, open(tmp, 'w')); os.replace(tmp, p)
+
+def _take_note(cfg):
+    """-> stages the note asks for (None = all), or False when there is no note"""
+    with _note_lock(cfg):
+        p = cfg.root('.update.pending'); got = _read(p)
+        if got is not False: os.remove(p)
+        return got
+
+def _read(p):
+    if not os.path.exists(p): return False
+    try: return json.load(open(p)).get('stages')
+    except Exception: return None                      # unreadable / old plain-text note: run everything
+
 def run(cfg, stages=None, if_idle=False, log=print, max_passes=20):
     """update under the lock -> list of (step, report) per pass, or None when another process took the request.
 
-    if_idle: when busy, leave <data>/.update.pending, then try the lock once more. A request is never lost:
-      * the holder removes the note before each pass and, after releasing the lock, looks for it again; a note found
+    if_idle: when busy, leave a note (<data>/.update.pending, with the stages asked for), then try the lock once more.
+    A request is never lost and never shrunk:
+      * the holder takes the note before each pass and, after releasing the lock, looks for it again; a note found
         then means a request arrived after its last check, so it takes the lock again (or leaves it to whoever has it)
       * the requester tries the lock after writing the note, so a holder that already finished is replaced by it
-    The extra pass uses the holder's stages."""
+      * a pass run for a note covers the note's stages and the holder's own (None = every stage)"""
     from . import pipeline as P
-    pending = cfg.root('.update.pending')
+    os.makedirs(cfg.root(), exist_ok=True)
     out, noted = [], False
     while len(out) < max_passes:
         try:
             with lock(cfg):
                 while len(out) < max_passes:
-                    if os.path.exists(pending): os.remove(pending)
-                    out.append(P.update(cfg, stages, log))
-                    if not os.path.exists(pending): break
+                    note = _take_note(cfg)
+                    run_stages = stages if note is False else _merge(stages, note)
+                    out.append(P.update(cfg, run_stages, log))
+                    if not os.path.exists(cfg.root('.update.pending')): break
                     log('changes arrived during the update: one more pass')
         except Busy:
             if out: return out                         # another process took the lock after ours: the note is its job
             if not if_idle: raise
             if noted:
                 log('another update is running; it will pick these changes up'); return None
-            open(pending, 'w').write(time.strftime('%Y-%m-%dT%H:%M:%S') + '\n'); noted = True
+            _leave_note(cfg, stages); noted = True
             continue                                   # the holder may have just finished: try once more
-        if not os.path.exists(pending): return out
+        if not os.path.exists(cfg.root('.update.pending')): return out
         log('a request arrived as the update finished: one more pass')
     return out
 
