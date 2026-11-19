@@ -1,8 +1,13 @@
 """agentmem command line.
 
   agentmem init                      write agentmem.toml (edit sources / projects before the first update)
-  agentmem update [--plan] [--only STAGES] [--yes]
-                                     one lifecycle run over new / changed transcripts (--plan: count only, no LLM)
+  agentmem init --agent pi [--build] [--yes] [--extension]
+                                     config for pi sessions with one project per repository found; --build: first update now;
+                                     --extension: install the pi extension that keeps the store updated (docs/PI.md)
+  agentmem update [--plan] [--only STAGES] [--yes] [--if-idle]
+                                     one lifecycle run over new / changed transcripts (--plan: count only, no LLM;
+                                     --if-idle: when another update is running, let it take these changes and return)
+  agentmem watch [--interval S]      update whenever transcripts change (foreground loop)
   agentmem status                    store sizes per project, last run
   agentmem split                     move a single-folder store (data/decisions.db ...) into one folder per project
   agentmem llm-check                 one tiny call through the configured backend (keys, model, cost)
@@ -12,7 +17,7 @@
                                      handoff document (team template T3): material pack, or the written document
   agentmem serve [--host H] [--port P] [--no-llm] [--no-dense] [--no-log]      REST API + POST /mcp
   agentmem mcp [--no-llm] [--no-dense] [--no-log]                              MCP server on stdio (for agent plugins)
-global: -c / --config PATH (default ./agentmem.toml)
+global: -c / --config PATH (default $AGENTMEM_CONFIG, else ./agentmem.toml, else ~/.agentmem/agentmem.toml)
 """
 import argparse, json, os, sys
 from . import config as C
@@ -71,10 +76,13 @@ log = true                         # data/query_log.jsonl: one line per /v1/sear
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='agentmem', description='Decision memory over coding-agent transcripts')
-    ap.add_argument('-c', '--config', default='agentmem.toml')
+    ap.add_argument('-c', '--config', default=None)
     sub = ap.add_subparsers(dest='cmd', required=True)
-    sub.add_parser('init')
+    i = sub.add_parser('init'); i.add_argument('--agent', choices=('pi',)); i.add_argument('--build', action='store_true')
+    i.add_argument('--yes', '-y', action='store_true'); i.add_argument('--extension', action='store_true')
     u = sub.add_parser('update'); u.add_argument('--plan', action='store_true'); u.add_argument('--only'); u.add_argument('--yes', '-y', action='store_true')
+    u.add_argument('--if-idle', action='store_true')
+    w = sub.add_parser('watch'); w.add_argument('--interval', type=float, default=300); w.add_argument('--only')
     sub.add_parser('status'); sub.add_parser('llm-check'); sub.add_parser('split')
     k = sub.add_parser('ask'); k.add_argument('question'); k.add_argument('--scope'); k.add_argument('--purpose'); k.add_argument('--k', type=int, default=5)
     k.add_argument('--json', action='store_true'); k.add_argument('--no-dense', action='store_true')
@@ -88,9 +96,23 @@ def main(argv=None):
     for f in ('--no-llm', '--no-dense', '--no-log'): m.add_argument(f, action='store_true')
     a = ap.parse_args(argv)
 
+    if a.config is None:                               # $AGENTMEM_CONFIG, ./agentmem.toml, ~/.agentmem/agentmem.toml (pi setup)
+        home = os.path.expanduser('~/.agentmem/agentmem.toml')
+        if os.environ.get('AGENTMEM_CONFIG'): a.config = os.environ['AGENTMEM_CONFIG']
+        elif a.cmd == 'init': a.config = home if a.agent == 'pi' else 'agentmem.toml'
+        else: a.config = 'agentmem.toml' if os.path.exists('agentmem.toml') or not os.path.exists(home) else home
     if a.cmd == 'init':
-        if os.path.exists(a.config): sys.exit(f'{a.config} exists; not overwritten')
-        open(a.config, 'w').write(TEMPLATE); print(f'wrote {a.config}: add [[sources]] and [[projects]], then `agentmem update --plan`'); return
+        if a.agent == 'pi':
+            from . import autoupdate as AU
+            AU.pi_init(a.config)
+            if a.extension: AU.install_extension()
+            else: print('automatic updates while using pi: agentmem init --agent pi --extension, or copy '
+                        f'{os.path.join(os.path.dirname(AU.__file__), "integrations", "agentmem-update.ts")} to ~/.pi/agent/extensions/')
+            if not a.build: print(f'next: agentmem -c {a.config} update --plan, then agentmem -c {a.config} update'); return
+            a.cmd, a.plan, a.only, a.if_idle = 'update', False, None, False      # first build right away
+        else:
+            if os.path.exists(a.config): sys.exit(f'{a.config} exists; not overwritten')
+            open(a.config, 'w').write(TEMPLATE); print(f'wrote {a.config}: add [[sources]] and [[projects]], then `agentmem update --plan`'); return
 
     cfg = C.load(a.config); C.setup_llm(cfg)
     if a.cmd == 'llm-check':
@@ -115,6 +137,11 @@ def main(argv=None):
     if a.cmd == 'update':
         from . import pipeline as P
         if not cfg['sources']: sys.exit('no [[sources]] in the config')
+        from . import autoupdate as AU
+        if a.if_idle:                                  # hooks: no prompt, no plan print, never two updates at once
+            out = AU.run(cfg, None, if_idle=True, log=lambda m: print(m, file=sys.stderr))
+            if out: print(json.dumps({'passes': len(out), 'step': out[-1][0], **out[-1][1].get('total', {})}, ensure_ascii=False))
+            return
         p = P.plan(cfg); print(json.dumps(p, ensure_ascii=False, indent=1))
         if a.plan: return
         if not a.yes and p['new_or_changed'] and sys.stdin.isatty():
@@ -122,8 +149,18 @@ def main(argv=None):
                      f'{cfg["llm"]["backend"]} / {cfg["llm"]["model"]}? [y/N] ').strip().lower() != 'y': return
         stages = [x.strip() for x in a.only.split(',')] if a.only else None
         if stages and set(stages) - set(P.STAGES): sys.exit(f'unknown stage; choose from {P.STAGES}')
-        step, R = P.update(cfg, stages)
+        try: out = AU.run(cfg, stages)
+        except AU.Busy: sys.exit('another agentmem update is running on this data dir (use --if-idle to leave it the changes)')
+        step, R = out[-1]
         print(json.dumps({'step': step, **R.get('total', {})}, ensure_ascii=False)); return
+
+    if a.cmd == 'watch':
+        from . import autoupdate as AU
+        if not cfg['sources']: sys.exit('no [[sources]] in the config')
+        print(f'watching {[s["path"] for s in cfg["sources"]]} every {a.interval:g}s (Ctrl-C to stop)', flush=True)
+        try: AU.watch(cfg, a.interval, [x.strip() for x in a.only.split(',')] if a.only else None)
+        except KeyboardInterrupt: pass
+        return
 
     if a.cmd == 'ask':
         import sqlite3
