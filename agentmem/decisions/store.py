@@ -98,8 +98,13 @@ def ingest(con, cfg, files, log=print, scope_of=None):
         raw = open(f, 'rb').read(); h = hashlib.sha256(raw).hexdigest()
         if con.execute('SELECT 1 FROM sessions WHERE raw_path=? AND raw_hash=?', (f, h)).fetchone(): st['unchanged'] += 1; continue
         t = T.read(f); sid = t['session_id']; msgs = t['messages']
-        if not msgs: st['empty'] += 1; continue
         row = con.execute('SELECT project, extracted_upto FROM sessions WHERE session_id=?', (sid,)).fetchone()
+        if not msgs:
+            st['empty'] += 1
+            if row and con.execute('SELECT 1 FROM messages WHERE session_id=? LIMIT 1', (sid,)).fetchone():   # every turn undone
+                st['rewound'] = st.get('rewound', 0) + 1; st['abandoned'] = st.get('abandoned', 0) + rewind(con, sid, 0)
+                con.execute('UPDATE sessions SET raw_hash=?, n_messages=0 WHERE session_id=?', (h, sid)); con.commit()
+            continue
         if row: scope, how = row[0], 'kept'
         elif scope_of and scope_of(f): scope, how = scope_of(f), 'routed'
         else: scope, how = scope_for(cfg, t)

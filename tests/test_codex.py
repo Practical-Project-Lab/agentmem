@@ -44,7 +44,7 @@ class Codex(unittest.TestCase):
     def test_decision_messages(self):
         t = T.read(G1)
         self.assertEqual((t['format'], t['session_id'], t['cwd']), ('codex', '01aaaaaa-0000-7000-8000-000000000001', '/work/todoapp'))
-        self.assertEqual([r for r, _, _ in t['messages']], ['user', 'assistant', 'user', 'user', 'assistant'])
+        self.assertEqual([r for r, _, _ in t['messages']], ['user', 'assistant', 'user', 'assistant'])   # the resend is recorded once
         self.assertFalse(any('AGENTS.md' in x or 'environment_context' in x or 'oai-mem' in x for _, _, x in t['messages']))
 
     def test_pipeline_routes_by_cwd(self):
@@ -60,8 +60,119 @@ class Codex(unittest.TestCase):
             e = sqlite3.connect(cfg.for_project('notes').p('episodes.db'))
             self.assertEqual(e.execute('SELECT count(*), group_concat(DISTINCT agent) FROM episodes').fetchone(), (1, 'codex'))   # subagent left out
             d = sqlite3.connect(cfg.for_project('todoapp').p('decisions.db'))
-            self.assertEqual(d.execute('SELECT count(*) FROM messages').fetchone()[0], 5)
+            self.assertEqual(d.execute('SELECT count(*) FROM messages').fetchone()[0], 4)
         finally: shutil.rmtree(tmp)
 
 if __name__ == '__main__':
     unittest.main()
+
+# ------------------------------------------------------------------ review of #12 (f04d909)
+import json
+def _L(ts, type_, payload): return {'timestamp': ts, 'type': type_, 'payload': payload}
+def _msg(role, text, kind='output_text', phase=None):
+    return {'type': 'message', 'role': role, 'content': [{'type': kind, 'text': text}], **({'phase': phase} if phase else {})}
+def _item(ts, item): return _L(ts, 'event_msg', {'type': 'item_completed', 'item': item})
+SID = '01dddddd-0000-7000-8000-000000000004'
+HEAD = [_L('2026-03-13T09:00:00Z', 'session_meta', {'id': SID, 'cwd': '/work/todoapp', 'source': 'cli'}),
+        _L('2026-03-13T09:00:01Z', 'turn_context', {'turn_id': 't1', 'cwd': '/work/todoapp', 'model': 'gpt-5.4'})]
+OLD = [  # generation 1: user_message event + response_item copies
+    _L('2026-03-13T09:00:02Z', 'response_item', _msg('user', '저장소는 SQLite로 하자', 'input_text')),
+    _L('2026-03-13T09:00:02Z', 'event_msg', {'type': 'user_message', 'message': '저장소는 SQLite로 하자'}),
+    _L('2026-03-13T09:00:09Z', 'response_item', _msg('assistant', 'SQLite로 구성했습니다.')),
+    _L('2026-03-13T09:00:09Z', 'event_msg', {'type': 'agent_message', 'message': 'SQLite로 구성했습니다.'})]
+NEW = [  # the same session resumed by a newer Codex: typed items only, content type "Text"
+    _item('2026-03-13T10:00:02Z', {'type': 'UserMessage', 'id': 'u2', 'content': [{'type': 'text', 'text': '아니, PostgreSQL로 바꾸자'}]}),
+    _item('2026-03-13T10:00:30Z', {'type': 'AgentMessage', 'id': 'a2', 'content': [{'type': 'Text', 'text': 'PostgreSQL로 바꿨습니다.'}], 'phase': 'final_answer'})]
+
+class ReviewFixes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(); self.sess = os.path.join(self.tmp, 's'); os.makedirs(self.sess)
+        self.f = os.path.join(self.sess, f'rollout-2026-03-13T09-00-00-{SID}.jsonl')
+    def tearDown(self): shutil.rmtree(self.tmp)
+    def write(self, rows): open(self.f, 'w').write(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows))
+    def episodes(self): return EP.build(self.f)
+
+    def test_p1_mixed_generations(self):
+        """old user_message turns + new UserMessage turns in one file: both requests, each with its own reply"""
+        self.write(HEAD + OLD + NEW)
+        self.assertEqual([(e['messages']['L1']['request'], e['messages']['L1']['final_reply']) for e in self.episodes()],
+                         [('저장소는 SQLite로 하자', 'SQLite로 구성했습니다.'), ('아니, PostgreSQL로 바꾸자', 'PostgreSQL로 바꿨습니다.')])
+        self.assertEqual([(r, x) for r, _, x in T.read(self.f)['messages']],
+                         [('user', '저장소는 SQLite로 하자'), ('assistant', 'SQLite로 구성했습니다.'),
+                          ('user', '아니, PostgreSQL로 바꾸자'), ('assistant', 'PostgreSQL로 바꿨습니다.')])
+
+    def test_p1_mixed_incremental_decisions(self):
+        from agentmem.decisions import store as DS
+        p = os.path.join(self.tmp, 'agentmem.toml')
+        open(p, 'w').write(f'[data]\ndir = "data"\nlayout = "single"\n[[sources]]\npath = "{self.sess}"\n[[projects]]\nname = "todoapp"\nmatch = ["/work/todoapp"]\n')
+        cfg = C.load(p); con = DS.connect(cfg.p('decisions.db'))
+        self.write(HEAD + OLD); DS.ingest(con, cfg, [self.f], log=lambda *a: None)
+        self.write(HEAD + OLD + NEW); DS.ingest(con, cfg, [self.f], log=lambda *a: None)
+        self.assertEqual([c for (c,) in con.execute('SELECT content FROM messages ORDER BY seq')],
+                         ['저장소는 SQLite로 하자', 'SQLite로 구성했습니다.', '아니, PostgreSQL로 바꾸자', 'PostgreSQL로 바꿨습니다.'])
+
+    def test_p1_agent_message_only(self):
+        """a turn whose reply is only an AgentMessage item with "Text" blocks"""
+        self.write(HEAD + NEW)
+        self.assertEqual(self.episodes()[0]['messages']['L1']['final_reply'], 'PostgreSQL로 바꿨습니다.')
+        self.assertEqual([r for r, _, _ in T.read(self.f)['messages']], ['user', 'assistant'])
+
+    def test_p1_rollback(self):
+        """thread_rolled_back {num_turns: 1} undoes the last turn: gone from both stores, its decision abandoned"""
+        from agentmem.decisions import store as DS
+        p = os.path.join(self.tmp, 'agentmem.toml')
+        open(p, 'w').write(f'[data]\ndir = "data"\nlayout = "single"\n[[sources]]\npath = "{self.sess}"\n[[projects]]\nname = "todoapp"\nmatch = ["/work/todoapp"]\n')
+        cfg = C.load(p); con = DS.connect(cfg.p('decisions.db'))
+        edit = [_L('2026-03-13T10:00:10Z', 'response_item', {'type': 'custom_tool_call', 'call_id': 'p1', 'name': 'apply_patch',
+                    'input': '*** Begin Patch\n*** Update File: /work/todoapp/db.py\n@@\n-ENGINE = "sqlite"\n+ENGINE = "postgresql"\n*** End Patch'}),
+                _L('2026-03-13T10:00:11Z', 'response_item', {'type': 'custom_tool_call_output', 'call_id': 'p1', 'output': 'Success. Updated the following files:\nM /work/todoapp/db.py'})]
+        self.write(HEAD + OLD + NEW[:1] + edit + NEW[1:]); DS.ingest(con, cfg, [self.f], log=lambda *a: None)
+        con.execute("INSERT INTO decisions(decision_id,session_id,decision,msg_seq,decided_at,status,scope) VALUES ('D-001',?,'저장소는 PostgreSQL',2,'2026-03-13T10:00:02Z','active','todoapp')", (SID,))
+        con.execute("UPDATE sessions SET extracted_upto=3"); con.commit()
+        back = [_L('2026-03-13T10:05:00Z', 'event_msg', {'type': 'thread_rolled_back', 'num_turns': 1}),
+                _item('2026-03-13T10:06:00Z', {'type': 'UserMessage', 'id': 'u3', 'content': [{'type': 'text', 'text': '그대로 SQLite 쓰고 인덱스만 추가해'}]})]
+        self.write(HEAD + OLD + NEW[:1] + edit + NEW[1:] + back)
+        eps = self.episodes()
+        self.assertEqual([e['messages']['L1']['request'] for e in eps], ['저장소는 SQLite로 하자', '그대로 SQLite 쓰고 인덱스만 추가해'])
+        self.assertFalse(any(m.get('file') for e in eps for m in e['modifications']))          # the undone turn's edit too
+        st = DS.ingest(con, cfg, [self.f], log=lambda *a: None)
+        self.assertEqual((st.get('rewound'), st.get('abandoned')), (1, 1))
+        self.assertEqual(dict(con.execute('SELECT decision_id, status FROM decisions')), {'D-001': 'abandoned'})
+        self.assertEqual([c for (c,) in con.execute('SELECT content FROM messages ORDER BY seq')],
+                         ['저장소는 SQLite로 하자', 'SQLite로 구성했습니다.', '그대로 SQLite 쓰고 인덱스만 추가해'])
+        self.write(HEAD + OLD + [_L('2026-03-13T10:07:00Z', 'event_msg', {'type': 'thread_rolled_back', 'num_turns': 5})])   # more turns than exist
+        self.assertEqual(self.episodes(), [])
+        DS.ingest(con, cfg, [self.f], log=lambda *a: None)
+        self.assertEqual(con.execute('SELECT count(*) FROM messages').fetchone()[0], 0)
+
+    def test_p2_aborted_turn(self):
+        rows = HEAD + [
+            _L('2026-03-13T09:00:02Z', 'event_msg', {'type': 'user_message', 'message': '전체 리팩터링 해줘'}),
+            _L('2026-03-13T09:00:05Z', 'response_item', _msg('assistant', '먼저 구조를 살펴보겠습니다.', phase='commentary')),
+            _L('2026-03-13T09:00:06Z', 'event_msg', {'type': 'turn_aborted', 'reason': 'interrupted'}),
+            _L('2026-03-13T09:01:00Z', 'event_msg', {'type': 'user_message', 'message': '파일 하나만 해'}),
+            _L('2026-03-13T09:01:05Z', 'response_item', _msg('assistant', '살펴보는 중입니다.', phase='commentary')),
+            _L('2026-03-13T09:01:30Z', 'response_item', _msg('assistant', 'todo.py만 정리했습니다.', phase='final_answer'))]
+        self.write(rows); eps = self.episodes()
+        self.assertEqual([(e['turns']['interrupts'], e['messages']['L1']['final_reply']) for e in eps], [(1, ''), (0, 'todo.py만 정리했습니다.')])
+
+    def test_p2_file_change_links_to_a_call(self):
+        """typed FileChange edits get an apply_patch tool call at the same seq (the repository check joins on it)"""
+        out = EP.build(G3, with_session=True); e = out['episodes'][0]
+        m = next(x for x in e['modifications'] if x['kind'] == 'edit')
+        call = next(x for x in e['messages']['L3']['items'] if x['seq'] == m['seq'])
+        self.assertEqual(call['tool'], 'apply_patch')
+        self.assertIn('*** Update File: /work/notes/notes.py', call['input']['patch'])
+        self.assertIn('+    return [n for n in NOTES if q.lower() in n.lower()]', call['input']['patch'])
+
+    def test_internal_turns_are_not_requests(self):
+        """a turn Codex starts itself (only injected response_item input) and the model-input copy of a typed request"""
+        ts = lambda t: _L(t, 'event_msg', {'type': 'task_started'})
+        self.write(HEAD + [ts('2026-03-13T09:00:01Z'),
+            _L('2026-03-13T09:00:02Z', 'response_item', _msg('user', '긴 맥락 복사본: 저장소는 SQLite로 하자 ...', 'input_text')),
+            _item('2026-03-13T09:00:02Z', {'type': 'UserMessage', 'content': [{'type': 'text', 'text': '저장소는 SQLite로 하자'}]}),
+            _L('2026-03-13T09:00:09Z', 'response_item', _msg('assistant', 'SQLite로 구성했습니다.')),
+            ts('2026-03-13T09:10:00Z'),
+            _L('2026-03-13T09:10:01Z', 'response_item', _msg('user', '<codex_internal_context>goal: continue</codex_internal_context>', 'input_text')),
+            _L('2026-03-13T09:10:09Z', 'response_item', _msg('assistant', '계속 진행했습니다.'))])
+        self.assertEqual([e['messages']['L1']['request'] for e in self.episodes()], ['저장소는 SQLite로 하자'])

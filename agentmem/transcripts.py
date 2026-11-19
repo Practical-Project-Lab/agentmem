@@ -4,7 +4,7 @@ formats (auto-detected, same detection as episodes.py)
   claude-code : ~/.claude/projects/<dir>/<session>.jsonl   records type=user|assistant, message.content = str | blocks
   omp         : ~/.omp/agent/sessions/**.jsonl            records type=message, message.role = user|assistant
   pi          : ~/.pi/agent/sessions/--<cwd>--/*.jsonl    same records as omp; only the active branch of the id/parentId tree
-  codex       : ~/.codex/sessions/**/rollout-*.jsonl     what the user typed + assistant replies (episodes.codex_requests);
+  codex       : ~/.codex/sessions/**/rollout-*.jsonl     what the user typed + assistant replies (episodes.codex_stream);
                                                           Codex's own subagent sessions (guardian review, ...) are skipped
 normalized message = (role, ts, text): only human-readable text (tool calls / results are left to the episode store),
 <system-reminder> blocks removed, secrets masked, harness / meta / sidechain / compaction-summary records skipped.
@@ -54,21 +54,10 @@ def read(path):
         for d in lines:
             if d.get('type') in ('session_meta', 'turn_context') and P(d).get('cwd'): cwd[P(d)['cwd']] += 1
         if EP.codex_subagent(lines): return {'session_id': sid, 'format': fmt, 'cwd': None, 'title': None, 'messages': []}
-        req = {seq: (ts, t) for seq, ts, t in EP.codex_requests(lines)}
-        replies = any(d.get('type') == 'response_item' and P(d).get('type') == 'message' and P(d).get('role') == 'assistant' for d in lines)
-        for seq, d in enumerate(lines):
-            p = P(d)
-            if seq in req:
-                ts, t = req[seq]
-                if not t or t.startswith(EP.CODEX_INJECTED + EP.SYNTHETIC_PREFIXES): continue
-                role = 'user'
-            elif d.get('type') == 'response_item' and p.get('type') == 'message' and p.get('role') == 'assistant':
-                ts, t, role = d.get('timestamp'), EP._codex_text(p.get('content')), 'assistant'
-            elif not replies and d.get('type') == 'event_msg' and p.get('type') == 'agent_message':
-                ts, t, role = d.get('timestamp'), EP.MEM_CITE.sub('\n', p.get('message') or '').strip(), 'assistant'
-            else: continue
-            t = _clean(t)
-            if t: msgs.append((role, ts, t))
+        for r in EP.codex_stream(lines)[0]:       # same normalisation as the episodes: per-record generation, rollbacks
+            if r['kind'] not in ('user', 'assistant'): continue
+            t = _clean(r['text'])
+            if t: msgs.append((r['kind'], r['ts'], t))
         return {'session_id': sid, 'format': fmt, 'cwd': cwd.most_common(1)[0][0] if cwd else None, 'title': None, 'messages': msgs}
     if fmt in ('omp', 'pi'):
         sid = os.path.splitext(os.path.basename(path))[0].split('_', 1)[-1]
