@@ -6,7 +6,7 @@
 - **에피소드** = 실제 사용자 요청 하나 + 다음 요청 전까지 에이전트가 한 모든 일
 - ID: `<session_id>#<n>` (예: `ea3890fe-45dd-42fd-95cd-6e6f4b118ec3#1`)
 - 에피소드 경계로 보지 않는 것: `isMeta` 메시지, 도구 결과, 합성 메시지(`<command-`, `<local-command`, `<task-notification>`, `<system-reminder>`, `Caveat:`, compaction 뒤 이어가기 요약 — handoff의 `SYNTHETIC_PREFIXES`와 같은 목록), `[Request interrupted ...]`(`turns.interrupts`로 셈), 서브에이전트(sidechain) 메시지. sidechain은 L3에도 넣지 않아요.
-- 형식: Claude Code transcript와 omp 세션을 읽어요(`episodes.detect_format`). `source.agent`에 `claude-code` / `omp`를 적어요.
+- 형식: Claude Code, Codex, omp, pi 세션을 읽어요(`episodes.detect_format`). `source.agent`에 `claude-code` / `codex` / `omp` / `pi`를 적어요. 도구 이름은 에이전트마다 달라요(셸: Claude Code `Bash`, Codex `exec_command`·`shell_command`, omp·pi `bash`).
 - **경계 소유권:** 에피소드 경계(어디서 끊는지)는 RAG가 정하고, handoff는 이를 그대로 받아 써요. 두 쪽 경계를 맞추려고 합성 메시지 목록을 handoff 파서와 같게 했어요.
 - v0.6 결정 저장소의 결정 중 같은 세션·같은 시간 범위의 것을 `L1.decisions`에 붙여요.
 

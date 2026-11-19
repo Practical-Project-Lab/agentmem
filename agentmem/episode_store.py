@@ -92,7 +92,7 @@ def decisions_for(dcon, e):
     """v0.6 decision store: decisions of the same session inside the episode's time range."""
     if dcon is None: return []
     rows = dcon.execute("""SELECT decision_id, decision, status, superseded_by, quote FROM decisions
-                           WHERE session_id=? AND decided_at BETWEEN ? AND ? ORDER BY decided_at""",
+                           WHERE session_id=? AND decided_at BETWEEN ? AND ? AND status<>'abandoned' ORDER BY decided_at""",
                         (e['session_id'], e['time']['start'], e['time']['end'])).fetchall()
     return [dict(zip(('id', 'text', 'status', 'superseded_by', 'quote'), r)) for r in rows]
 

@@ -179,7 +179,7 @@ STRUCTURE = """[이번 조건의 구조 지시]
 - 선택 목차(관련 사실/근거가 있을 때만): ## API 및 데이터 계약, ## 설계 의도, ## 후속 작업과 수정 영향 를 추가하라."""
 
 def source_block(episodes, root, cap=9000):
-    """SOURCE when the caller gives none: the recorded diffs of the changed files (L2). Prefer real files (--source)."""
+    """SOURCE when the caller gives none: the recorded diffs of the changed files (L2): the memory reads conversation records only, never repository files."""
     out, n = [], 0
     for e in sorted(episodes, key=lambda e: e['time']['start'] or ''):
         for c in e['messages'].get('L2') or []:

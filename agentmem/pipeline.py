@@ -70,7 +70,9 @@ def _plan(cfg, files):
     changed = [f for f in files if have.get(f) != hashlib.sha256(open(f, 'rb').read()).hexdigest()]
     chars = wins = 0
     for f in changed:                                 # windows never span sessions
-        t = T.read(f); done = con.execute('SELECT count(*) FROM messages WHERE session_id=?', (t['session_id'],)).fetchone()[0] if con else 0
+        t = T.read(f)
+        stored = con.execute('SELECT role, ts, content FROM messages WHERE session_id=? ORDER BY seq', (t['session_id'],)).fetchall() if con else []
+        done = DS.diverge(stored, t['messages'])          # same point ingest re-extracts from (a rewound tail counts)
         c = sum(min(len(m[2]), 2500) + 40 for m in t['messages'][done:]); chars += c; wins += -(-c // 45_000)
     return {'transcripts': len(files), 'new_or_changed': len(changed), 'new_text_chars': chars,
             'extract_windows_approx': wins, 'sources': [s['path'] for s in cfg['sources']]}

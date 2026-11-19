@@ -1,0 +1,3 @@
+{"timestamp": "2026-03-12T10:05:00Z", "type": "session_meta", "payload": {"id": "01cccccc-0000-7000-8000-000000000003", "cwd": "/work/notes", "source": {"subagent": {"other": "guardian"}}, "thread_source": "guardian_review"}}
+{"timestamp": "2026-03-12T10:05:01Z", "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "id": "m9", "content": [{"type": "text", "text": "이 명령이 안전한지 검토해"}]}, "thread_id": "01bbbbbb-0000-7000-8000-000000000002", "turn_id": "u1"}}
+{"timestamp": "2026-03-12T10:05:02Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "안전합니다."}]}}

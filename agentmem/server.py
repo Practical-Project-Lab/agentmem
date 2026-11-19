@@ -332,10 +332,10 @@ def document_pack(body):
             out = {'api_version': API_VERSION, 'request_id': uuid.uuid4().hex, 'pack': pack}
             if body.get('render'): out['prompt_block'] = DP.render(pack)
             if body.get('generate'):
-                src = body.get('source')
-                if src is not None and not isinstance(src, str): raise bad('source must be a string (numbered SOURCE text)')
-                out['document'], _ = DP.generate(pack, src or DP.source_block(eps, pack['project_root']), cond)
-                out['source_used'] = 'given' if src else 'recorded_diffs'
+                if body.get('source') is not None:      # memory keeps to conversation records: no outside files as SOURCE
+                    raise bad('source is not accepted: the document is written from the recorded diffs')
+                out['document'], _ = DP.generate(pack, DP.source_block(eps, pack['project_root']), cond)
+                out['source_used'] = 'recorded_diffs'
         except BudgetExceeded as e: raise ApiError(429, 'BUDGET_EXCEEDED', str(e))
         out['usage'] = {'latency_ms': int(1000 * (time.time() - t0)), 'llm_cost_usd': round(SPENT[0] - spent0, 6)}
         log_query({'request_id': out['request_id'], 'endpoint': 'document_pack', 'caller': body.get('caller'), 'query': body['feature'],
