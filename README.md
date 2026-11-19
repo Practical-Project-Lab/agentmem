@@ -1,6 +1,6 @@
 # agentmem
 
-코딩 에이전트 대화 기록(Claude Code, omp, pi)에서 **결정**을 뽑아 쌓고, 나중에 다른 에이전트가 "X를 어떻게 하기로 했고 왜 그랬나"를 물으면 근거와 함께 답하는 도구예요.
+코딩 에이전트 대화 기록(Claude Code, Codex, omp, pi)에서 **결정**을 뽑아 쌓고, 나중에 다른 에이전트가 "X를 어떻게 하기로 했고 왜 그랬나"를 물으면 근거와 함께 답하는 도구예요.
 
 - 결정마다 원문 인용(verbatim quote)이 붙고, 인용이 대화에 실제로 없으면 버려요.
 - 결정이 나중에 바뀌면 대체 관계(`superseded_by`)로 이어서, 답할 때 "이전 결정 → 현재 결정" 이력을 함께 줘요.
@@ -12,7 +12,7 @@
 ## 라이프사이클
 
 ```
-transcripts (Claude Code / omp / pi JSONL)
+transcripts (Claude Code / Codex / omp / pi JSONL)
    │  agentmem update  (새로 생기거나 바뀐 transcript만, 몇 번을 다시 돌려도 안전)
    ├─ 1 ingest    세션·메시지 저장, 프로젝트(scope) 지정 ─────────────── 규칙 기반 (LLM 없음)
    ├─ 2 episodes  요청 단위 에피소드 + L1 요약·카테고리 ──────────────── LLM
@@ -71,6 +71,10 @@ layout = "per_project"                        # 프로젝트마다 data/<프로�
 [[sources]]                                   # Claude Code: 작업 폴더마다 ~/.claude/projects 아래 폴더 하나
 path = "~/.claude/projects/-Users-me-work-todoapp"
 glob = "*.jsonl"
+
+[[sources]]                                   # Codex CLI: 날짜 폴더 아래 rollout-*.jsonl
+path = "~/.codex/sessions"
+glob = "**/rollout-*.jsonl"
 
 [[sources]]                                   # omp
 path = "~/.omp/agent/sessions"

@@ -8,6 +8,7 @@ LLM fields (Haiku, one call per batch): L1 summary, category (fixed list).
 transcript formats (auto-detected):
   claude-code : ~/.claude/projects/<dir>/<session>.jsonl  (also SWE-chat transcripts)
   omp         : ~/.omp/agent/sessions/**.jsonl            (entries: session / message / compaction / model_change)
+  codex       : ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl  (openai/codex CLI; {timestamp, type, payload} lines, see build_codex)
   pi          : ~/.pi/agent/sessions/--<cwd>--/*.jsonl    (badlogic/pi-mono; omp's parent format, entries form an id/parentId
                 tree: only the active branch is read; model_change = {provider, modelId}; `bashExecution` / `custom`
                 messages are not user instructions)
@@ -78,8 +79,8 @@ def is_real_prompt(d):
     return t
 
 def detect_format(raw_path):
-    """claude-code | omp | pi. pi: under ~/.pi/agent/, or a model_change with modelId, or a versioned session header whose
-    entries carry parentId (omp entries do not)."""
+    """claude-code | omp | pi | codex. pi: under ~/.pi/agent/, or a model_change with modelId, or a versioned session header
+    whose entries carry parentId (omp entries do not). codex: {timestamp, type, payload} lines (session_meta, response_item, ...)."""
     pi_path = '/.pi/agent/' in raw_path.replace(os.sep, '/')
     sessionish = versioned = parent = False
     with open(raw_path, encoding='utf-8', errors='replace') as fh:
@@ -88,6 +89,7 @@ def detect_format(raw_path):
             try: d = json.loads(line)
             except Exception: continue
             if not isinstance(d, dict): continue
+            if 'payload' in d and d.get('type') in ('session_meta', 'turn_context', 'response_item', 'event_msg', 'compacted'): return 'codex'
             if d.get('type') == 'model_change' and 'modelId' in d: return 'pi'
             if d.get('type') == 'session' and 'version' in d: versioned = True
             if 'parentId' in d: parent = True
@@ -250,6 +252,171 @@ def build_omp(lines, sid):
                 _check(cur, useq, cts, str(inp.get('command', '')), res, is_err)
     return eps, {'compactions': compactions, 'model_changes': model_changes, 'session_id': sid}
 
+# ---------------------------------------------------------------- Codex (openai/codex CLI rollouts)
+# ~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl, lines {timestamp, type, payload}. Three generations seen:
+#   1  response_item function_call exec_command | shell_command | shell (+ write_stdin), custom_tool_call apply_patch;
+#      event_msg user_message / agent_message / exec_command_end / patch_apply_end
+#   2  "code mode": custom_tool_call exec (JavaScript calling tools.exec_command / apply_patch), event_msg patch_apply_end
+#   3  event_msg item_completed with typed items: UserMessage, AgentMessage, CommandExecution, FileChange, ContextCompaction
+# Requests come from what the user typed (event_msg user_message, else UserMessage items); response_item user messages
+# also carry injected context (AGENTS.md, environment, permissions) and are used only when neither exists.
+CODEX_INJECTED = ('<environment_context', '<user_instructions', '# AGENTS.md', '<INSTRUCTIONS>', '<permissions', '<collaboration_mode',
+                  '<user_shell_command', '<skill', '<turn_aborted', '<subagent_notification', '<goal_context')
+CODEX_SHELL = {'exec_command', 'shell_command', 'shell', 'local_shell_call', 'container.exec'}
+
+MEM_CITE = re.compile(r'\s*<oai-mem-citation>[\s\S]*?</oai-mem-citation>\s*')
+
+def _codex_text(content):
+    t = '\n'.join(b.get('text', '') for b in content or [] if isinstance(b, dict) and b.get('type') in ('input_text', 'output_text', 'text'))
+    return MEM_CITE.sub('\n', t).strip()          # memory citations Codex appends to replies
+
+def _codex_output(out):
+    """function_call_output.output -> (text, is_error). Plain text ("Process exited with code N") or JSON {output, metadata}"""
+    meta = {}
+    if isinstance(out, dict): text, meta = out.get('output') or out.get('content') or '', out.get('metadata') or {}
+    else:
+        text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
+        if text.startswith('{'):
+            try:
+                j = json.loads(text)
+                if isinstance(j, dict) and 'output' in j: text, meta = str(j.get('output') or ''), j.get('metadata') or {}
+            except ValueError: pass
+    code = meta.get('exit_code')
+    if code is None:
+        m = re.search(r'(?:Process exited with code|Exit code:)\s*(-?\d+)', text[:400])
+        code = int(m.group(1)) if m else None
+    return text, bool(code) or bool(meta.get('success') is False)
+
+def _codex_args(p):
+    if p.get('type') == 'custom_tool_call':
+        x = p.get('input') or ''
+        return {'patch': x} if p.get('name') == 'apply_patch' else {'code': x} if p.get('name') == 'exec' else {'input': x}
+    if p.get('type') == 'local_shell_call': return dict((p.get('action') or {}))
+    a = p.get('arguments')
+    try: return json.loads(a) if isinstance(a, str) else (a or {})
+    except ValueError: return {'arguments': a}
+
+def _patch_files(patch):
+    """apply_patch text -> [(path, op, body)] (op: add | update | delete; body: that file's hunk lines, a diff)"""
+    heads = list(re.finditer(r'^\*\*\* (Add|Update|Delete) File: (.+)$', patch or '', re.M))
+    out = []
+    for i, m in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(patch)
+        body = re.sub(r'\n?\*\*\* End (Patch|of File)\s*$', '', patch[m.end():end].strip('\n'))
+        out.append((m.group(2).strip(), m.group(1).lower(), body))
+    return out
+
+def codex_subagent(lines):
+    """a session Codex started for itself (session_meta.source = {"subagent": ...}, e.g. guardian review): not the user's"""
+    meta = next((d.get('payload') for d in lines if d.get('type') == 'session_meta' and isinstance(d.get('payload'), dict)), {}) or {}
+    return isinstance(meta.get('source'), dict) and 'subagent' in meta['source']
+
+def codex_requests(lines):
+    """[(seq, ts, text)] of what the user typed; same choice of source as build_codex"""
+    P = lambda d: d.get('payload') if isinstance(d.get('payload'), dict) else {}
+    ev = lambda d: P(d).get('type') if d.get('type') == 'event_msg' else None
+    src = ('event' if any(ev(d) == 'user_message' for d in lines) else
+           'item' if any(ev(d) == 'item_completed' and (P(d).get('item') or {}).get('type') == 'UserMessage' for d in lines) else 'response')
+    out = []
+    for seq, d in enumerate(lines):
+        p = P(d); text = None
+        if src == 'event' and ev(d) == 'user_message': text = p.get('message') or ''
+        elif src == 'item' and ev(d) == 'item_completed' and (p.get('item') or {}).get('type') == 'UserMessage': text = _codex_text(p['item'].get('content'))
+        elif src == 'response' and d.get('type') == 'response_item' and p.get('type') == 'message' and p.get('role') == 'user': text = _codex_text(p.get('content'))
+        if text is not None: out.append((seq, d.get('timestamp'), text.strip()))
+    return out
+
+def build_codex(lines, sid):
+    eps, cur, pending, model, compactions, model_changes, cwd = [], None, {}, None, [], [], None
+    if codex_subagent(lines):
+        meta = next((d['payload'] for d in lines if d.get('type') == 'session_meta'), {})
+        return [], {'compactions': [], 'model_changes': [], 'session_id': meta.get('id') or sid, 'subagent': True}
+    P = lambda d: d.get('payload') if isinstance(d.get('payload'), dict) else {}
+    ev = lambda d: P(d).get('type') if d.get('type') == 'event_msg' else None
+    requests = {seq: text for seq, _, text in codex_requests(lines)}
+    has_reply = any(d.get('type') == 'response_item' and P(d).get('type') == 'message' and P(d).get('role') == 'assistant' for d in lines)
+    patched = {P(d).get('call_id') for d in lines if ev(d) == 'patch_apply_end'}            # apply_patch calls with a result event
+    patched |= {'item'} if any(ev(d) == 'item_completed' and (P(d).get('item') or {}).get('type') == 'FileChange' for d in lines) else set()
+    def mod(seq, ts, path, op, ok, diff=None, err=None):
+        k = sum(1 for m in cur['mods'] if m.get('file') == path) + 1
+        cur['mods'].append({'seq': seq, 'ts': ts, 'kind': 'write' if op == 'add' else 'edit', 'file': path, 'attempt': k,
+                            'outcome': 'applied' if ok else 'error', **({'error': (err or '')[:300]} if not ok else {})})
+        if ok and diff is not None:
+            cur['L2'].append({'file': path, 'language': LANG.get(os.path.splitext(path or '')[1].lower()), 'op': 'write' if op == 'add' else 'edit',
+                              'diff': diff, 'snippet': None})
+    for seq, d in enumerate(lines):
+        t, p, ts = d.get('type'), P(d), d.get('timestamp')
+        if t == 'session_meta':
+            sid = p.get('id') or sid; cwd = p.get('cwd') or cwd; continue
+        if t == 'turn_context':
+            cwd = p.get('cwd') or cwd
+            if p.get('model') and p['model'] != model: model = p['model']; model_changes.append({'ts': ts, 'model': model})
+            continue
+        if t == 'compacted' or ev(d) == 'context_compacted' or (ev(d) == 'item_completed' and (p.get('item') or {}).get('type') == 'ContextCompaction'):
+            if not compactions or compactions[-1] != ts: compactions.append(ts)
+            if cur and (not cur['compactions'] or cur['compactions'][-1] != ts): cur['compactions'].append(ts)
+            continue
+        # requests
+        text = requests.get(seq)
+        if text is not None:
+            if text.startswith('<turn_aborted') and cur: cur['interrupts'] += 1
+            if not text or text.startswith(CODEX_INJECTED + SYNTHETIC_PREFIXES): continue
+            if cur and cur['prompt'] == text and not cur['assistant_ids'] and not cur['L3']: eps.pop()   # sent again before any work
+            cur = _new_episode(sid, len(eps) + 1, text, ts, seq, model); eps.append(cur)
+            if cwd: cur['cwd'][cwd] += 1
+            continue
+        if cur is None: continue
+        if ts: cur['ts'][1] = ts
+        cur['seq'][1] = seq
+        # replies
+        if t == 'response_item' and p.get('type') == 'message' and p.get('role') == 'assistant':
+            cur['assistant_ids'].add(p.get('id') or seq)
+            if model: cur['models'][model] += 1
+            x = _codex_text(p.get('content'))
+            if x.strip(): cur['final_text'] = x
+            continue
+        if not has_reply and ev(d) == 'agent_message' and (p.get('message') or '').strip():
+            cur['assistant_ids'].add(seq); cur['final_text'] = p['message']; continue
+        # tool calls
+        if t == 'response_item' and p.get('type') in ('function_call', 'custom_tool_call', 'local_shell_call'):
+            pending[p.get('call_id') or p.get('id')] = (p.get('name') or p['type'], _codex_args(p), ts, seq); continue
+        if t == 'response_item' and p.get('type') in ('function_call_output', 'custom_tool_call_output'):
+            name, inp, cts, useq = pending.pop(p.get('call_id'), ('?', {}, ts, seq))
+            res, is_err = _codex_output(p.get('output'))
+            if name == 'apply_patch' and re.search(r'(?i)\b(error|failed|invalid patch)\b', res[:300]) and 'Success' not in res[:40]: is_err = True
+            cur['L3'].append(_l3(useq, cts, name, inp, res, is_err))
+            if name == 'apply_patch' and p.get('call_id') not in patched and not patched & {'item'}:
+                for path, op, body in _patch_files(inp.get('patch')): mod(useq, cts, path, op, not is_err, body, err=res)
+            elif name in CODEX_SHELL:
+                c = inp.get('cmd') or inp.get('command') or ''
+                _check(cur, useq, cts, ' '.join(c) if isinstance(c, list) else str(c), res, is_err)
+            continue
+        if ev(d) == 'patch_apply_end':
+            c = pending.get(p.get('call_id'))           # the apply_patch call it reports on (its output may come later)
+            useq = c[3] if c else next((x['seq'] for x in reversed(cur['L3']) if x['tool'] == 'apply_patch'), seq)
+            for path, ch in (p.get('changes') or {}).items():
+                ch = ch if isinstance(ch, dict) else {}
+                mod(useq, ts, path, ch.get('type') or 'update', bool(p.get('success', True)), ch.get('unified_diff') or ch.get('content'), p.get('stderr'))
+            continue
+        if ev(d) == 'item_completed':
+            it = p.get('item') or {}
+            if it.get('type') == 'FileChange':
+                for path, ch in (it.get('changes') or {}).items():
+                    ch = ch if isinstance(ch, dict) else {}
+                    mod(seq, ts, path, ch.get('type') or 'update', it.get('status') in (None, 'completed'), ch.get('unified_diff') or ch.get('content'), it.get('stderr'))
+            elif it.get('type') == 'CommandExecution' and not any(x['seq'] == seq for x in cur['L3']):
+                c = it.get('command'); cmd = ' '.join(c) if isinstance(c, list) else str(c or '')
+                for pc in it.get('parsed_cmd') or []:
+                    if isinstance(pc, dict) and pc.get('cmd'): cmd = pc['cmd']; break
+                out = it.get('aggregated_output') or ((it.get('stdout') or '') + (it.get('stderr') or ''))
+                is_err = bool(it.get('exit_code')) or it.get('status') == 'failed'
+                cur['L3'].append(_l3(seq, ts, 'exec_command', {'cmd': cmd, 'workdir': it.get('cwd')}, out, is_err))
+                _check(cur, seq, ts, cmd, out, is_err)
+            elif it.get('type') == 'AgentMessage' and not has_reply:
+                x = _codex_text(it.get('content'))
+                if x.strip(): cur['assistant_ids'].add(it.get('id') or seq); cur['final_text'] = x
+    return eps, {'compactions': compactions, 'model_changes': model_changes, 'session_id': sid}
+
 def to_episode(e, agent, repo, transcript_path):
     """internal record -> api Episode (all detail levels; the API layer drops levels that were not requested)."""
     reply = e['final_text'] or ''
@@ -278,7 +445,10 @@ def build(raw_path, repo=None, with_session=False):
         except Exception: continue
     agent = detect_format(raw_path)
     sid = next((d.get('sessionId') for d in lines if d.get('sessionId')), os.path.splitext(os.path.basename(raw_path))[0])
-    if agent in ('omp', 'pi'):
+    if agent == 'codex':
+        sid = os.path.splitext(os.path.basename(raw_path))[0][-36:]
+        eps, meta = build_codex(lines, sid); sid = meta.pop('session_id')
+    elif agent in ('omp', 'pi'):
         sid = os.path.splitext(os.path.basename(raw_path))[0].split('_', 1)[-1]
         eps, meta = build_omp(pi_to_omp(lines) if agent == 'pi' else lines, sid); sid = meta.pop('session_id')
     else:
