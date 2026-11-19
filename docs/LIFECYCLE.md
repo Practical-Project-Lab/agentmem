@@ -15,7 +15,7 @@
 | 9 index | 결정·에피소드 텍스트 → `dense.pt` | 텍스트 해시가 바뀐 행만 다시 임베딩 |
 
 ## 1. ingest: 세션과 프로젝트
-- transcript 형식은 자동으로 알아내요: Claude Code(`type: user|assistant`), omp(`type: message`, `session`, `compaction`, `model_change`).
+- transcript 형식은 자동으로 알아내요: Claude Code(`type: user|assistant`), omp(`type: message`, `session`, `compaction`, `model_change`), pi(omp와 같은 항목의 `id`/`parentId` 트리), Codex(`{timestamp, type, payload}` 줄: `session_meta`, `response_item`, `event_msg`). Codex는 사용자가 친 메시지(`event_msg user_message`, 최신 형식은 `item_completed`의 `UserMessage`)만 요청으로 보고, AGENTS.md·환경 정보처럼 끼워 넣는 메시지와 Codex가 스스로 띄운 서브에이전트 세션은 빼요.
 - 결정 추출에 쓰는 메시지는 사람이 읽는 텍스트만이에요. 도구 호출·결과, `isMeta`, 사이드체인, compaction 요약, 하네스가 넣은 메시지(`<command-`, `<task-notification>` 등)는 빼고, `<system-reminder>`는 지워요. 2만 자가 넘는 메시지는 앞 2천 자만 써요.
 - 저장 전에 비밀값 패턴(API 키, GitHub·HF 토큰, AWS 키, 개인 키, `password=` 등)을 가려요.
 - **scope(프로젝트)** 는 세션의 작업 폴더(`cwd`)로 정해요. `[[projects]]`의 `match` 순서대로 맞춰 보고, 없으면 `scope.fallback`을 따라요. 한 번 정한 세션의 scope는 바뀌지 않아요.

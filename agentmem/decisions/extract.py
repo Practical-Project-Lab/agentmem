@@ -59,7 +59,7 @@ def extract(con, step, per_msg=2_500, log=print):
         active = con.execute("SELECT decision_id, scope, decision FROM decisions WHERE status IN ('active','pending') ORDER BY decided_at DESC LIMIT 120").fetchall()
         res, _ = llm(PROMPT.format(wm=base, scope=scope, active='\n'.join(f'{a} [{s}] {d}' for a, s, d in active) or '(없음)', sid=sid[:8],
                                    span=f'#{w[0][0]}~#{w[-1][0]}',
-                                   transcript='\n'.join(f'[#{s} {r} {(t or "")[:16]}] {x[:per_msg]}' for s, r, t, x in w)), f'extract_s{step}')
+                                   transcript='\n'.join(f'[#{s} {r} {(t or "")[:16]}] {x[:per_msg]}' for s, r, t, x in w)), f'extract_s{step}', keys={'decisions': [{'decision': str, 'quote': str, 'msg_seq': int}]})
         st['windows'] += 1
         by_seq = {m[0]: m for m in w}
         for d in res.get('decisions', []) if isinstance(res.get('decisions'), list) else []:

@@ -67,8 +67,9 @@ class DocPack(unittest.TestCase):
         out = self.pack(episode_ids=[f'{B}#1'], generate=True)
         self.assertTrue(out['document'].startswith('# 저장소 전환')); self.assertEqual(out['source_used'], 'recorded_diffs')
         self.assertIn('(SOURCE 없음)', self.fake.prompt)                                # fixture edit has no recorded diff
-        out = self.pack(episode_ids=[f'{B}#1'], generate=True, source=DP.numbered('db.py', 'import psycopg'), cond='I0')
-        self.assertEqual(out['source_used'], 'given'); self.assertIn('L0001: import psycopg', self.fake.prompt)
+        with self.assertRaises(SV.ApiError):                                            # no outside files as SOURCE
+            self.pack(episode_ids=[f'{B}#1'], generate=True, source=DP.numbered('db.py', 'import psycopg'))
+        out = self.pack(episode_ids=[f'{B}#1'], generate=True, cond='I0')
         self.assertNotIn('과거 작업 이력', self.fake.prompt)
         from agentmem import answer as Q
         saved = Q.llm

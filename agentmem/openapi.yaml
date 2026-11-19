@@ -306,7 +306,6 @@ components:
         render: { type: boolean }
         generate: { type: boolean }
         cond: { type: string, enum: [IR, I0], default: IR }
-        source: { type: string, description: 'generate only: numbered SOURCE text; default = recorded diffs' }
         caller: { type: string }
     PackFact:
       type: object
@@ -348,7 +347,7 @@ components:
         pack: { $ref: '#/components/schemas/DocumentPack' }
         prompt_block: { type: string }
         document: { type: string, description: 'generate=true: the Markdown document' }
-        source_used: { type: string, enum: [given, recorded_diffs] }
+        source_used: { type: string, enum: [recorded_diffs], description: 'SOURCE is always the diffs recorded in the conversations' }
         usage: { type: object }
     Decision:
       type: object
