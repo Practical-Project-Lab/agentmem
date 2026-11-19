@@ -73,6 +73,7 @@ def build(dcon, episodes, feature, purpose='', files=None, scope=None):
                                                   AND source IN ({','.join('?' * len(STRONG_LINKS))})""", [*touched, *STRONG_LINKS]) if d not in ids]
         if scope: ids = [d for d in ids if (dcon.execute('SELECT scope FROM decisions WHERE decision_id=?', (d,)).fetchone() or [None])[0] == scope]
     cur = list(dict.fromkeys(Q.resolve(dcon, d) for d in ids)) if ids else []
+    cur = [d for d in cur if (dcon.execute('SELECT status FROM decisions WHERE decision_id=?', (d,)).fetchone() or ['abandoned'])[0] != 'abandoned']   # dropped branch
     row = lambda d: dcon.execute('SELECT decision, status, decided_at, session_id, msg_seq FROM decisions WHERE decision_id=?', (d,)).fetchone()
     sec, cost = {}, 0.0
     if cur:

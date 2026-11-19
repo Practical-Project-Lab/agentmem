@@ -22,4 +22,4 @@ agentmem = "agentmem.cli:main"
 packages = ["agentmem", "agentmem.decisions"]
 
 [tool.setuptools.package-data]
-agentmem = ["openapi.yaml"]
+agentmem = ["openapi.yaml", "integrations/*.ts"]

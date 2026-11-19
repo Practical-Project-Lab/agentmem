@@ -43,7 +43,7 @@ def route(cfg, files, llm_ok=True, log=print):
                 name, _ = DS.scope_for(cfg, t); routes[f] = name; changed = True
         groups.setdefault(name, []).append(f)
     if changed and llm_ok:
-        tmp = cfg.root('routes.json.tmp'); json.dump(routes, open(tmp, 'w'), ensure_ascii=False, indent=0); os.replace(tmp, cfg.root('routes.json'))
+        os.makedirs(cfg.root(), exist_ok=True); tmp = cfg.root('routes.json.tmp'); json.dump(routes, open(tmp, 'w'), ensure_ascii=False, indent=0); os.replace(tmp, cfg.root('routes.json'))
     return groups
 
 def _check_layout(cfg):
@@ -90,6 +90,7 @@ def update(cfg, stages=None, log=print):
 def _update(cfg, files, stages=None, log=print):
     from .config import setup_dense
     stages = stages or STAGES
+    os.makedirs(cfg.p(), exist_ok=True)
     con = DS.connect(cfg.p('decisions.db')); econ = ES.connect(cfg.p('episodes.db'))
     step = (con.execute('SELECT max(step) FROM runs').fetchone()[0] or 0) + 1
     con.execute('INSERT INTO runs VALUES (?,?,?,?)', (step, now(), None, '{}')); con.commit()
@@ -162,7 +163,7 @@ def split(cfg, log=print):
     routes = dict(src.execute('SELECT raw_path, project FROM sessions')); src.close()
     out = {}
     for name in names:
-        pc = cfg.for_project(name or 'unknown'); dd, ed = pc.p('decisions.db'), pc.p('episodes.db')
+        pc = cfg.for_project(name or 'unknown'); dd, ed = pc.p('decisions.db'), pc.p('episodes.db'); os.makedirs(pc.p(), exist_ok=True)
         for path in (dd, ed):
             if os.path.exists(path): raise SystemExit(f'{path} already exists; not overwritten')
         _copy(dsrc, dd); con = sqlite3.connect(dd)

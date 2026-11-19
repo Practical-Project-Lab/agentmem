@@ -17,6 +17,18 @@ class DocPack(unittest.TestCase):
     @classmethod
     def tearDownClass(cls): DP.llm = cls.saved; shutil.rmtree(cls.tmp)
 
+    def test_abandoned_decision_not_in_pack(self):     # re-review: a decision of a dropped pi branch is no fact
+        import sqlite3
+        con = sqlite3.connect(self.cfg.for_project('todoapp').p('decisions.db'))
+        con.execute("""INSERT INTO decisions(decision_id,session_id,decision,quote,msg_seq,decided_at,status,scope,step)
+                       SELECT 'D-009', session_id, '저장소는 YAML 파일', 'YAML', msg_seq, decided_at, 'abandoned', scope, 1 FROM decisions WHERE decision_id='D-001'""")
+        con.commit()
+        saved = DP.llm
+        DP.llm = lambda p, step, **kw: ({'items': [{'id': d, 'section': 'flow'} for d in ('D-001', 'D-009')]}, 0.0) if step == 'doc_assign' else saved(p, step, **kw)
+        try: p = self.pack()['pack']
+        finally: DP.llm = saved; con.execute("DELETE FROM decisions WHERE decision_id='D-009'"); con.commit(); con.close()
+        self.assertNotIn('YAML', json.dumps(p, ensure_ascii=False))
+
     def pack(self, **kw):
         return SV.document_pack({'feature': '저장소 Postgres 전환', 'purpose': '새 담당자가 저장소 전환을 이어받도록', **kw})[1]
 
