@@ -129,7 +129,7 @@ def call_tool(cfg, name, args):
         con = sqlite3.connect(SV.CFG['ddb'])
         try:
             rows = Q.by_file(con, args['file'].strip(), args.get('question'), limit=int(args.get('limit') or 20))
-            return {'file': args['file'], 'decisions': [dict(r, why=Q.why_block(con, r['id'])['spec_line'], conflicts=Q.conflicts(con, r['id'])) for r in rows]}
+            return {'file': args['file'], 'decisions': [dict(r, why=Q.why_block(con, r['id'])['spec_line'], conflicts=Q.conflicts(con, r['id']), **SV.extras(con, r['id'])) for r in rows]}
         finally: con.close()
     if name == 'memory_doc_pack':
         return _api(SV.document_pack, dict(args, caller='mcp'))

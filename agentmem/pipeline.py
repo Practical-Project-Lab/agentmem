@@ -10,19 +10,23 @@ watermarks (extraction), judged-pair tables (dedup), done-lists (why), content h
   6 dedup      near-duplicate decisions merged into clusters (needs dense)                               LLM
   7 why        reason / rejected alternatives backfilled from the source conversation (quote-checked)    LLM
   8 files      decision <-> file links (edits in the decision's episode, mentions)                       no LLM
-  9 index      dense embeddings for decisions and episodes (so `serve` starts fast)                      no LLM
-  * scope.fallback = "llm" votes once per new session.
+  9 commits    project's git checkout: did the decision's edits land in a commit, are they still at HEAD   no LLM
+ 10 docs       project documents at HEAD: sections that agree with / contradict a decision                LLM
+ 11 github     issues / PRs (gh CLI): the PR a landed commit belongs to, issues it closes, mentions      no LLM
+ 12 index      dense embeddings for decisions and episodes (so `serve` starts fast)                      no LLM
+  * scope.fallback = "llm" votes once per new session. Stages 9-11 are skipped for a project without a repository.
 
 layout = "per_project" (default): every transcript is routed to its project first (routes.json in the root data dir keeps
-the answer, so a session never moves), then the nine stages run once per project inside <data>/<project>/. Decisions are
+the answer, so a session never moves), then the stages run once per project inside <data>/<project>/. Decisions are
 compared (compete / confirm / dedup) only inside one project. `agentmem split` turns a single-layout store into folders.
 """
 import hashlib, json, os, shutil, sqlite3, time
 from . import episode_store as ES, transcripts as T
 from .decisions import store as DS, extract as EX, supersede as SU, dedup as DD, why as WY, files as FL
+from . import code as CODE, docs as DOCS, github as GH
 from .llm import SPENT, now
 
-STAGES = ['ingest', 'episodes', 'extract', 'compete', 'confirm', 'dedup', 'why', 'files', 'index']
+STAGES = ['ingest', 'episodes', 'extract', 'compete', 'confirm', 'dedup', 'why', 'files', 'commits', 'docs', 'github', 'index']
 
 # ---------------------------------------------------------------- routing (per-project layout)
 def _routes(cfg):
@@ -116,6 +120,9 @@ def _update(cfg, files, stages=None, log=print):
     stage('dedup', lambda: DD.run(con, D, cfg.p('dense.pt')))
     stage('why', lambda: WY.run(con, log=log))
     stage('files', lambda: FL.build(con, econ))
+    stage('commits', lambda: CODE.run(con, econ, cfg, log=log))      # project's git checkout: landed / still in the code
+    stage('docs', lambda: DOCS.run(con, cfg, log=log))               # documents at rev: agrees / contradicts (LLM)
+    stage('github', lambda: GH.run(con, cfg, log=log))               # issues / PRs (gh CLI)
     def index():
         if D is None: return {'skipped': 'dense retrieval not available'}
         a = D.Index(cfg.p('dense.pt'), 'decisions').sync(D.decision_rows(con), log=log)

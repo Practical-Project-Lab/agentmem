@@ -37,6 +37,10 @@ layout = "per_project"             # one folder per project: data/<project>/{dec
 # name = "myapp"
 # description = "FastAPI + React data quality service"
 # match = ["~/work/myapp"]
+# repo = "~/work/myapp"            # git checkout: decisions vs commits / HEAD (default: a match path that is a git repo)
+# rev = "HEAD"                     # branch or commit to compare against
+# docs = ["docs/**/*.md"]          # documents compared with decisions (default: every *.md / *.mdx)
+# github = "owner/myapp"           # issues / PRs via the gh CLI (default: the origin remote on github.com)
 
 [scope]
 fallback = "cwd"                   # unmatched sessions: "cwd" (folder name) | "llm" (vote among projects) | "unknown"

@@ -396,6 +396,46 @@ components:
               topic: { type: [string, 'null'], description: 'what the two disagree on' }
               issue: { type: integer, description: 'conflict issue id' }
               since: { type: [string, 'null'], description: 'when the conflict was found' }
+        code:
+          type: object
+          description: 'The project repository (stage commits): did the edits made for the decision reach a commit, and are they still in the code at HEAD. in_head unknown when the project has no repository or the decision made no edit.'
+          required: [in_head, files]
+          properties:
+            in_head: { type: string, enum: [yes, partial, no, gone, unknown] }
+            head: { type: [string, 'null'], description: commit the check ran against }
+            files:
+              type: array
+              items:
+                type: object
+                properties:
+                  file: { type: string, description: path as written in the transcript }
+                  repo_path: { type: [string, 'null'], description: 'path in the repository now (renames followed)' }
+                  landed:
+                    type: [object, 'null']
+                    properties: { sha: { type: string }, ts: { type: string }, subject: { type: string } }
+                  in_head: { type: string, enum: [yes, partial, no, gone, unknown] }
+        docs:
+          type: array
+          description: 'Sections of the project documents at HEAD that agree with or contradict the decision (stage docs, LLM-judged). contradicts first.'
+          items:
+            type: object
+            properties:
+              path: { type: string }
+              heading: { type: string }
+              relation: { type: string, enum: [agrees, contradicts] }
+              note: { type: string }
+        links:
+          type: array
+          description: 'GitHub issues / PRs (stage github). via: pr (the commit the edit landed in belongs to it), closes (that PR closes the issue), mentioned (named near the decision).'
+          items:
+            type: object
+            properties:
+              kind: { type: string, enum: [issue, pr] }
+              number: { type: integer }
+              title: { type: [string, 'null'] }
+              state: { type: [string, 'null'], description: 'open | closed | merged' }
+              url: { type: [string, 'null'] }
+              via: { type: array, items: { type: string, enum: [pr, closes, mentioned] } }
     AnswerResponse:
       type: object
       required: [api_version, request_id, query, status, answer, alternatives, partial_candidates, candidates]

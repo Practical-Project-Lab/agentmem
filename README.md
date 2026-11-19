@@ -22,7 +22,10 @@ transcripts (Claude Code / omp / pi JSONL)
    ├─ 6 dedup     거의 같은 결정을 한 묶음으로 (bge-m3 + reranker) ────── LLM
    ├─ 7 why       이유·기각 대안을 원문 인용과 함께 보강 ───────────────── LLM
    ├─ 8 files     결정 ↔ 파일 (그 에피소드에서 수정한 파일, 언급) ──────── LLM 없음
-   └─ 9 index     결정·에피소드 임베딩 캐시 ─────────────────────────── LLM 없음
+   ├─ 9 commits   결정의 편집이 커밋됐나, 지금 코드(HEAD)에 남아 있나 ───── LLM 없음 (git 레포가 있을 때)
+   ├─10 docs      레포 문서 중 결정과 같은/다른 말을 하는 절 ──────────── LLM (git 레포가 있을 때)
+   ├─11 github    결정 ↔ PR·이슈 (커밋이 들어간 PR, 닫은 이슈, 언급) ───── LLM 없음 (gh CLI)
+   └─12 index     결정·에피소드 임베딩 캐시 ─────────────────────────── LLM 없음
          │
          ▼
    agentmem serve  →  POST /v1/answer  (결정 답변: 하이브리드 검색 + 리랭커 → 답변기 → 인용 확인 → 검증기)
@@ -118,6 +121,30 @@ api_cap_usd = 30.0                               # 모든 실행 누적 상한 (
 - 비용 기록(`api_ledger.jsonl`)에는 키 대신 `file:2` 같은 이름만 남아요. 환경 변수 `AGENTMEM_BACKEND`, `AGENTMEM_API_KEYS_FILE`, `AGENTMEM_FORCE_MODEL`, `AGENTMEM_BUDGET_USD`, `AGENTMEM_API_CAP_USD`로 설정을 덮어쓸 수 있어요.
 - `agentmem llm-check`: 아주 짧은 호출 한 번으로 키·모델·비용 기록을 확인해요.
 
+## 레포와 대조하기 (커밋, 문서, 이슈·PR)
+
+대화 기록만으로는 결정이 실제로 코드에 들어갔는지, 문서와 맞는지 알 수 없어요. 프로젝트에 git 레포를 알려 주면 `update`가 세 가지를 더 해요.
+
+```toml
+[[projects]]
+name = "myapp"
+match = ["~/work/myapp"]
+repo = "~/work/myapp"        # 생략하면 match 경로 중 git 레포인 것
+github = "owner/myapp"       # 생략하면 origin remote (github.com일 때)
+docs = ["docs/**/*.md"]      # 생략하면 모든 *.md / *.mdx
+```
+
+| 단계 | 하는 일 | 결정 객체 |
+|---|---|---|
+| commits | 결정 때 에이전트가 한 편집의 추가된 줄을 찾아, 그 뒤 30일 안에 같은 파일을 바꾼 커밋 중 그 줄을 넣은 커밋을 찾아요. 그리고 지금 HEAD 파일에 그 줄이 남아 있는지 봐요. 파일 이동·이름 변경은 따라가요 | `code.in_head`: yes / partial / no / gone / unknown, `code.files[].landed` |
+| docs | HEAD의 문서를 제목 단위 절로 나눠 색인하고, 결정마다 가까운 절 3개까지 LLM이 판정해요. 같은 절은 내용이 바뀔 때만 다시 판정해요 | `docs[]`: agrees / contradicts + 근거 |
+| github | `gh` CLI로 이슈·PR을 받아(바뀐 것만), 편집이 들어간 커밋의 PR, 그 PR이 닫은 이슈("Fixes #N"), 결정 근처 대화에 나온 번호를 이어요 | `links[]`: pr / closes / mentioned |
+
+- 사람이 나중에 손으로 되돌린 결정은 `in_head: "no"`가 돼요. 문서가 갱신되지 않은 결정은 `docs`의 `contradicts`로 드러나요.
+- 레포 경로는 transcript의 절대 경로와 달라도 돼요. 경로 끝부분이 맞는 파일로 이어요.
+- 비용: commits·github는 LLM이 없어요. docs는 후보 절이 있는 결정 8개마다 호출 1번이에요. SWE-chat monodreams(결정 600개, 문서 106개)에서 후보 22개, 호출 3번이었어요.
+- 레포가 없는 프로젝트는 세 단계를 건너뛰어요. `gh`가 없거나 로그인하지 않았으면 github 단계만 건너뛰어요.
+
 ## MCP로 에이전트에 붙이기
 
 에이전트(pi 플러그인, Claude Code, 다른 MCP 클라이언트)가 작업하면서 결정 기억을 도구로 불러 쓸 수 있어요. 도구는 모두 읽기 전용이에요.
@@ -199,3 +226,5 @@ python tests/contract_test.py --url http://localhost:8765   # 실행 중인 서�
 - 프롬프트가 한국어라 결정·요약이 한국어로 저장돼요. 질문은 한국어·영어 모두 되지만(bge-m3), 다른 언어로 저장하려면 프롬프트를 바꿔야 해요.
 - 평가는 SWE-chat(영어 대화, 4개 레포)과 LLM이 만든 질문으로 했어요. 실제 사용 질문으로는 아직 평가하지 않았어요. `query_log.jsonl`에 쌓이는 질문으로 다시 평가하는 게 다음 단계예요.
 - transcript는 뒤에 덧붙기만 한다고 가정해요(append-only). 중간이 바뀐 파일은 새 메시지만 반영돼요.
+- 커밋 대조는 결정이 나온 요청(에피소드) 안의 편집만 봐요. 다음 요청에서 이어서 고친 파일은 그 결정에 붙지 않아요. 에이전트가 고친 줄을 사람이 다듬어 커밋했으면 못 찾을 수 있어요(`landed: null`).
+- 문서 대조는 LLM 판정이라 틀릴 수 있어요. `contradicts`는 확인할 곳을 알려 주는 신호로 쓰세요.

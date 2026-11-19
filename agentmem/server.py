@@ -247,7 +247,12 @@ def decision_obj(con, dcon, Q, did, chain=None):
             'chain': [{'id': d, 'decided_at': Q.card(dcon, d)['decided_at'], 'text': Q.card(dcon, d)['decision']} for d in ch],
             'evidence': {'session_id': c['session'], 'msg_seq': c['msg_seq'], 'quote': c['quote'],
                          'episode_id': episode_of(con, c['session'], c['decided_at'])},
-            'conflicts': Q.conflicts(dcon, did)}
+            'conflicts': Q.conflicts(dcon, did), **extras(dcon, did)}
+
+def extras(dcon, did):
+    """what the project's repository says about the decision: code (git), docs (documents), links (GitHub)"""
+    from . import code as CODE, docs as DOCS, github as GH
+    return {'code': CODE.code_of(dcon, did), 'docs': DOCS.docs_of(dcon, did), 'links': GH.links_of(dcon, did)}
 
 def answer(body):
     """v0.6 decision store, answer v10: hybrid retrieval (BM25 + dense + rerank) -> answerer -> evidence check -> verifier.

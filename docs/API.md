@@ -62,6 +62,10 @@ POST /v1/answer
 - **부분 답은 답이 아니에요:** 질문의 일부만 정하는 결정은 `partial_candidates`에 따로 담아요(`asked`/`gives`에 검증기가 본 차이). SWE-chat 405개 세션 평가에서 이렇게 해서 답 없는 질문에 틀린 답을 내는 경우가 125 → 66으로 줄었어요(`docs/EVAL.md`).
 - **답 형식(`Decision`):** 결정문, 결정 시각, `why`(spec §4 줄 `<결정> — <이유>. 기각: <대안>`, 이유·기각 대안의 출처), `chain`(대체 이력, 오래된 것부터), `evidence`(세션, 메시지 번호, 원문 인용, 그 결정이 나온 `episode_id`). 에피소드를 `GET /v1/episodes/{id}?detail=L2,L3`로 펼치면 그때 한 작업을 볼 수 있어요.
 - **열린 충돌(`conflicts`):** 같은 질문에 다른 답을 주는데 아직 대체 관계로 정리되지 않은 다른 결정이에요. 예: `[{"with": "D-120", "topic": "E2E 테스트를 무엇부터 할지", "issue": 7, "since": "…"}]`. 없으면 빈 배열이에요. 대체 판정이 나서 정리되면 빠져요. MCP `memory_file`의 결정마다 같은 `conflicts`가 붙어요.
+- **코드(`code`):** 결정 때 에이전트가 한 편집이 커밋됐는지(`landed`), 지금 HEAD 코드에 남아 있는지(`in_head`: yes / partial / no / gone / unknown). 파일 이름이 바뀌었으면 따라가요(`repo_path`). 프로젝트에 git 레포가 없거나 편집이 없는 결정은 `unknown`.
+- **문서(`docs`):** 레포 문서(HEAD 기준) 중 결정과 같은 말을 하는 절(`agrees`)과 다르게 정해 둔 절(`contradicts`). LLM 판정이에요.
+- **이슈·PR(`links`):** 결정의 편집이 들어간 커밋의 PR(`pr`), 그 PR이 닫은 이슈(`closes`), 결정 근처 대화에 나온 이슈·PR(`mentioned`).
+- 셋 다 `memory_file`의 결정에도 붙어요. 설정은 README "레포와 대조하기".
 - `candidates[]`에는 답변기가 본 후보와 각 후보의 결과(`selected` / `alternative` / `partial` / `rejected_by_verifier` / `evidence_failed` / `not_selected`)가 있어요.
 - LLM 호출은 질문 하나에 2~4번(답변기 1 + 고른 결정마다 검증 1)이에요. CLI 백엔드에서 10~40초 걸려요. `--no-llm`으로 띄운 서버나 `--decisions-db`가 없는 서버에서는 503 `INDEX_UNAVAILABLE`이에요.
 

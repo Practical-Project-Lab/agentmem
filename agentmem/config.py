@@ -92,6 +92,8 @@ def load(path='agentmem.toml'):
         if pr['name'] in names: raise ValueError(f'duplicate project {pr["name"]}')
         names.add(pr['name']); pr.setdefault('description', ''); pr.setdefault('match', [])
         pr['match'] = [os.path.expanduser(m) for m in ([pr['match']] if isinstance(pr['match'], str) else pr['match'])]
+        if pr.get('repo'): pr['repo'] = os.path.abspath(os.path.expanduser(rel(pr['repo'])))
+        if isinstance(pr.get('docs'), str): pr['docs'] = [pr['docs']]
     if c['data']['layout'] not in ('per_project', 'single'): raise ValueError('data.layout must be per_project | single')
     if c['scope']['fallback'] not in ('cwd', 'llm', 'unknown'): raise ValueError('scope.fallback must be cwd | llm | unknown')
     if c['scope']['fallback'] == 'llm' and not c['projects']: raise ValueError('scope.fallback = "llm" needs [[projects]] with descriptions')
