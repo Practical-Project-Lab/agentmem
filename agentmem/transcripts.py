@@ -25,13 +25,14 @@ def find(cfg):
             if os.path.isfile(f): out.append(os.path.abspath(f))
     return list(dict.fromkeys(out))
 
-def _clean(t):
+def _clean(t, masked=True):
     t = SYSR.sub('', t or '').strip()
     if len(t) > MAX_MSG: t = t[:2000] + f'\n[...oversize {len(t)} chars not indexed]'
-    return mask(t)
+    return mask(t) if masked else t
 
-def read(path):
-    """-> {session_id, format, cwd, title, messages: [(role, ts, text)]}; session_id matches episodes.build."""
+def read(path, masked=True):
+    """-> {session_id, format, cwd, title, messages: [(role, ts, text)]}; session_id matches episodes.build.
+    masked=False: the text before masking (decisions.store.realign tells a masking change from a changed conversation)"""
     lines = []
     for l in open(path, encoding='utf-8', errors='replace'):
         if not l.strip(): continue
@@ -48,7 +49,7 @@ def read(path):
         if EP.codex_subagent(lines): return {'session_id': sid, 'format': fmt, 'cwd': None, 'title': None, 'messages': []}
         for r in EP.codex_stream(lines)[0]:       # same normalisation as the episodes: per-record generation, rollbacks
             if r['kind'] not in ('user', 'assistant'): continue
-            t = _clean(r['text'])
+            t = _clean(r['text'], masked)
             if t: msgs.append((r['kind'], r['ts'], t))
         return {'session_id': sid, 'format': fmt, 'cwd': cwd.most_common(1)[0][0] if cwd else None, 'title': None, 'messages': msgs}
     if fmt in ('omp', 'pi'):
@@ -61,7 +62,7 @@ def read(path):
             if d.get('type') != 'message' or not isinstance(m, dict) or m.get('role') not in ('user', 'assistant'): continue
             t = EP._text_blocks(m.get('content')).strip()
             if m['role'] == 'user' and t.startswith(EP.SYNTHETIC_PREFIXES): continue
-            t = _clean(t)
+            t = _clean(t, masked)
             if t: msgs.append((m['role'], d.get('timestamp'), t))
     else:
         sid = next((d.get('sessionId') for d in lines if d.get('sessionId')), os.path.splitext(os.path.basename(path))[0])
@@ -72,7 +73,7 @@ def read(path):
             if d.get('type') not in ('user', 'assistant') or d.get('isMeta') or d.get('isSidechain') or d.get('isCompactSummary'): continue
             t = EP._text_blocks((d.get('message') or {}).get('content')).strip()
             if d['type'] == 'user' and t.startswith(EP.SYNTHETIC_PREFIXES): continue
-            t = _clean(t)
+            t = _clean(t, masked)
             if t: msgs.append((d['type'], d.get('timestamp'), t))
     return {'session_id': sid, 'format': fmt, 'cwd': cwd.most_common(1)[0][0] if cwd else None, 'title': title, 'messages': msgs}
 

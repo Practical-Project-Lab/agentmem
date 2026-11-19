@@ -117,7 +117,7 @@ python tests/contract_test.py --url http://localhost:8765 [--llm]   # 응답을 
 ```
 
 - **검색기:** FTS5 trigram BM25(열 가중치 request 1, final_reply 0.5, summary 1.5, files 2, tools 0.5)에 두 글자 단어 매칭을 더해요. trigram 색인은 세 글자 미만 단어를 못 찾는데, 한국어 단어 대부분이 두 글자라(충돌, 판정) 같은 열에서 `instr`로 따로 찾고 같은 가중치로 점수를 더해요. 카테고리 `boost`는 일치하면 ×1.5, 후보 카테고리면 ×1.2예요.
-- **Dense (v1.2):** `pip install "agentmem[dense]"`로 torch와 sentence-transformers를 설치하면 `agentmem/dense.py`가 에피소드(요청 앞 1,500자 + L1 요약)와 결정(`결정 | 인용`)을 bge-m3로 임베딩해요. `/v1/search`는 같은 필터 안에서 dense 상위 50개를 BM25 순위와 RRF(k=60)로 합쳐요. dense로 찾은 결과는 `matched_on`에 `dense`가 붙어요. `retriever: "bm25"`로 끌 수 있어요. 임베딩은 데이터 폴더의 `dense.pt`에 캐시하고 `agentmem update`의 index 단계와 서버 시작 때 새로 들어오거나 바뀐 행만 다시 계산해요(처음 한 번: Apple M 계열 mps에서 결정 4,196개 90초, 에피소드 5,417개 5분 남짓).
+- **Dense (v1.2):** `pip install "agentmem[dense]"`로 torch와 sentence-transformers를 설치하면 `agentmem/dense.py`가 에피소드(요청 앞 1,500자 + L1 요약)와 결정(`결정 | 인용`)을 bge-m3로 임베딩해요. `/v1/search`는 같은 필터 안에서 dense 상위 50개를 BM25 순위와 RRF(k=60)로 합쳐요. dense로 찾은 결과는 `matched_on`에 `dense`가 붙어요. `retriever: "bm25"`로 끌 수 있어요. 임베딩은 데이터 폴더의 `dense.pt`에 캐시하고 `agentmem update`의 index 단계, 서버 시작 때, 그리고 서버가 떠 있는 동안 저장소가 바뀐 것을 알아챘을 때 새로 들어오거나 바뀐 행만 다시 계산해요(처음 한 번: Apple M 계열 mps에서 결정 4,196개 90초, 에피소드 5,417개 5분 남짓).
 - **에피소드 검색 비교(SWE-chat 405개 세션, 한국어 질문, 정답 = 그 결정이 나온 에피소드, 상위 1/5/10개 안에 정답이 든 비율):**
 
   | | 에이전트 질문 111개 | test410 앞 196개 |

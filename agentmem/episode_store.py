@@ -8,6 +8,7 @@ import os, base64, json, sqlite3, time
 from concurrent.futures import ThreadPoolExecutor
 
 from . import episodes as EP
+from .mask import MASK_VERSION, leaked, mask, mask_json, scrub
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY, agent TEXT, repo_id TEXT, transcript_path TEXT,
@@ -25,13 +26,57 @@ CREATE TABLE IF NOT EXISTS modifications (episode_id TEXT, idx INTEGER, seq INTE
 CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(episode_id UNINDEXED, request, final_reply, summary, files, tools,
   tokenize='trigram');
 CREATE TABLE IF NOT EXISTS ingest_state (transcript_path TEXT PRIMARY KEY, raw_hash TEXT, session_id TEXT, ingested_at TEXT);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
 def connect(path):
     if os.path.dirname(path): os.makedirs(os.path.dirname(path), exist_ok=True)
     con = sqlite3.connect(path, check_same_thread=False, timeout=30)
     if 'symbols' in [r[1] for r in con.execute('PRAGMA table_info(episodes)')]: _migrate_no_ast(con)
-    con.executescript(SCHEMA); return con
+    con.executescript(SCHEMA); remask(con); return con
+
+def remask(con):
+    """stores masked with older rules (agentmem/mask.py MASK_VERSION) are masked again. A session whose transcript is
+    still there is rebuilt from it (older rules may have hidden only part of a secret: "password: hunter 2 fake" kept
+    "2 fake", which masking the stored text cannot find), keeping its LLM summaries and categories; the pieces the
+    older rules left visible are then scrubbed from the summaries too. Other sessions are masked in place.
+    -> True when it ran"""
+    r = con.execute("SELECT value FROM meta WHERE key='mask_version'").fetchone()
+    if r and int(r[0]) >= MASK_VERSION: return False
+    pieces, rebuilt = set(), set()
+    for sid, path, repo in con.execute('SELECT session_id, transcript_path, repo_id FROM sessions').fetchall():
+        if not (path and os.path.isfile(path)): continue
+        try: out = EP.build(path, repo, with_session=True); raw = {e['episode_id']: e for e in EP.build(path, repo, masked=False)}
+        except Exception: continue
+        if out['session']['session_id'] != sid: continue
+        old = {eid: (req, rep, summ, json.loads(body)) for eid, req, rep, summ, body in
+               con.execute('SELECT episode_id, request, final_reply, summary, body FROM episodes WHERE session_id=?', (sid,))}
+        for e in out['episodes']:
+            eid = e['episode_id']; o = old.get(eid); w = raw.get(eid)
+            if o is None: continue
+            if w:
+                L1 = w['messages']['L1']; pieces.update(leaked(o[0] or '', L1['request'] or '')); pieces.update(leaked(o[1] or '', L1['final_reply'] or ''))
+                items = w['messages']['L3']['items']
+                for idx, inp, content in con.execute('SELECT idx, input, content FROM tool_calls WHERE episode_id=?', (eid,)).fetchall():
+                    if idx < len(items):
+                        x = items[idx]; pieces.update(leaked(content or '', x['result']['content'] or ''))
+                        pieces.update(leaked(inp or '', json.dumps(x['input'], ensure_ascii=False)))
+            e['category'] = o[3].get('category'); e['messages']['L1']['summary'] = o[2]
+        put(con, out['session'], out['episodes']); rebuilt.add(sid)
+    pieces = sorted(pieces, key=len, reverse=True)
+    for eid, sid, req, rep, summ, body in con.execute('SELECT episode_id, session_id, request, final_reply, summary, body FROM episodes').fetchall():
+        b = json.loads(body); new_summ = summ and scrub(mask(summ), pieces)
+        if sid not in rebuilt: req, rep, b = mask(req or ''), mask(rep or ''), json.loads(mask_json(body))
+        if b.get('messages', {}).get('L1'): b['messages']['L1']['summary'] = new_summ
+        con.execute('UPDATE episodes SET request=?, final_reply=?, summary=?, body=? WHERE episode_id=?', (req, rep, new_summ, json.dumps(b, ensure_ascii=False), eid))
+        con.execute('UPDATE episodes_fts SET request=?, final_reply=?, summary=? WHERE episode_id=?', (req, rep, new_summ or '', eid))
+        if sid not in rebuilt:
+            for rid, inp, content in con.execute('SELECT rowid, input, content FROM tool_calls WHERE episode_id=?', (eid,)).fetchall():
+                con.execute('UPDATE tool_calls SET input=?, content=? WHERE rowid=?', (mask_json(inp), content and mask(content), rid))
+            for rid, cmd, err in con.execute('SELECT rowid, command, error FROM modifications WHERE episode_id=?', (eid,)).fetchall():
+                con.execute('UPDATE modifications SET command=?, error=? WHERE rowid=?', (cmd and mask(cmd), err and mask(err), rid))
+    con.execute("INSERT OR REPLACE INTO meta VALUES ('mask_version', ?)", (str(MASK_VERSION),)); con.commit()
+    return True
 
 def _migrate_no_ast(con):
     """older stores: drop the AST table, the symbols column and rebuild the FTS index without it"""
