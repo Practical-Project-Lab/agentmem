@@ -2,7 +2,7 @@
 import os, hashlib, json, sqlite3
 from ..llm import llm, now
 from .. import transcripts as T
-from ..mask import MASK_VERSION, mask, mask_json
+from ..mask import MASK_VERSION, align, leaked, mask, mask_json, scrub
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -36,34 +36,64 @@ def connect(path):
     if os.path.dirname(path): os.makedirs(os.path.dirname(path), exist_ok=True)
     con = sqlite3.connect(path, timeout=60, check_same_thread=False); con.executescript(SCHEMA); remask(con); return con
 
+def realign(con, sid, raw, write=True):
+    """stored messages of a session against its transcript read without masking (transcripts.read(masked=False)).
+    A stored message that is the same message masked by older rules (same role / time, the text equal outside the
+    placeholders) is rewritten with the current masking; it is not a change of the conversation and must not rewind
+    it. -> (first seq where the conversation really differs, pieces of secrets the older masking left visible)"""
+    rows = con.execute('SELECT id, role, ts, content FROM messages WHERE session_id=? ORDER BY seq', (sid,)).fetchall()
+    pieces = set()
+    for i, (rid, role, ts, c) in enumerate(rows):
+        if i >= len(raw) or (role, ts) != tuple(raw[i][:2]) or align(c or '', raw[i][2]) is None: return i, pieces
+        new = mask(raw[i][2])
+        if new != c:
+            pieces.update(leaked(c or '', raw[i][2]))
+            if write:
+                con.execute("INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', ?, ?)", (rid, c))
+                con.execute('UPDATE messages SET content=? WHERE id=?', (new, rid))
+                con.execute('INSERT INTO messages_fts(rowid, content) VALUES (?,?)', (rid, new))
+    return len(rows), pieces
+
+def _remask_decisions(con, pieces, sids=None):
+    """decisions / why backfills: current masking, plus the leaked pieces scrubbed (they were extracted from messages
+    the older rules masked only in part)"""
+    pieces = sorted(pieces, key=len, reverse=True)
+    m = lambda t: t and scrub(mask(t), pieces)
+    mj = lambda t: t and scrub(mask_json(t), pieces)
+    q = 'SELECT decision_id, decision, reason, quote, alternatives, related_refs FROM decisions'
+    rows = con.execute(q).fetchall() if sids is None else [r for s_ in sids for r in con.execute(q + ' WHERE session_id=?', (s_,)).fetchall()]
+    for row in rows:
+        new = (m(row[1]), m(row[2]), m(row[3]), mj(row[4]), mj(row[5]))
+        if new != row[1:]:
+            con.execute('UPDATE decisions SET decision=?, reason=?, quote=?, alternatives=?, related_refs=? WHERE decision_id=?', (*new, row[0]))
+            con.execute('UPDATE decisions_fts SET text=? WHERE decision_id=?', (new[0] or '', row[0]))
+        w = con.execute('SELECT reason, reason_quote, alternatives, quotes FROM why_backfill WHERE decision_id=?', (row[0],)).fetchone()
+        if w:
+            nw = (m(w[0]), m(w[1]), mj(w[2]), mj(w[3]))
+            if nw != w: con.execute('UPDATE why_backfill SET reason=?, reason_quote=?, alternatives=?, quotes=? WHERE decision_id=?', (*nw, row[0]))
+
 def remask(con):
-    """stores masked with older rules (agentmem/mask.py MASK_VERSION) are masked again in place: messages, decisions and
-    why backfills. Messages are only ever appended, so without this they keep what the old rules missed. Masking is
-    idempotent, so the re-masked messages still equal what transcripts.read gives (no rewind). -> True when it ran"""
+    """stores masked with older rules (agentmem/mask.py MASK_VERSION) are masked again. Messages are only ever
+    appended, so without this they keep what the old rules missed. A session whose transcript is still there is
+    re-masked from it (realign): older rules may have hidden only part of a secret, which masking the stored text
+    cannot find, and the stored messages then equal what transcripts.read gives, so the next update does not take them
+    for a changed conversation. Other messages are masked in place. -> True when it ran"""
     r = con.execute("SELECT value FROM meta WHERE key='mask_version'").fetchone()
     if r and int(r[0]) >= MASK_VERSION: return False
-    if con.execute('SELECT 1 FROM messages LIMIT 1').fetchone() or con.execute('SELECT 1 FROM decisions LIMIT 1').fetchone():
-        for rid, c in con.execute('SELECT id, content FROM messages').fetchall():
-            if c and mask(c) != c: con.execute('UPDATE messages SET content=? WHERE id=?', (mask(c), rid))
-        con.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
-        for row in con.execute('SELECT decision_id, decision, reason, quote, alternatives, related_refs FROM decisions').fetchall():
-            did, dec, reason, quote, alts, refs = row
-            new = (dec and mask(dec), reason and mask(reason), quote and mask(quote), mask_json(alts), mask_json(refs))
-            if new != row[1:]:
-                con.execute('UPDATE decisions SET decision=?, reason=?, quote=?, alternatives=?, related_refs=? WHERE decision_id=?', (*new, did))
-                con.execute('UPDATE decisions_fts SET text=? WHERE decision_id=?', (new[0] or '', did))
-        for row in con.execute('SELECT decision_id, reason, reason_quote, alternatives, quotes FROM why_backfill').fetchall():
-            new = (row[1] and mask(row[1]), row[2] and mask(row[2]), mask_json(row[3]), mask_json(row[4]))
-            if new != row[1:]: con.execute('UPDATE why_backfill SET reason=?, reason_quote=?, alternatives=?, quotes=? WHERE decision_id=?', (*new, row[0]))
+    pieces = set()
+    for sid, path in con.execute('SELECT session_id, raw_path FROM sessions').fetchall():
+        k = 0
+        if path and os.path.isfile(path):
+            try: k, p = realign(con, sid, T.read(path, masked=False)['messages']); pieces |= p
+            except Exception: k = 0
+        for rid, c in con.execute('SELECT id, content FROM messages WHERE session_id=? AND seq>=?', (sid, k)).fetchall():
+            if c and mask(c) != c:
+                con.execute("INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', ?, ?)", (rid, c))
+                con.execute('UPDATE messages SET content=? WHERE id=?', (mask(c), rid))
+                con.execute('INSERT INTO messages_fts(rowid, content) VALUES (?,?)', (rid, mask(c)))
+    _remask_decisions(con, pieces)
     con.execute("INSERT OR REPLACE INTO meta VALUES ('mask_version', ?)", (str(MASK_VERSION),)); con.commit()
     return True
-
-VOTE = """다음 대화가 어느 프로젝트에 관한 것인지 하나만 골라라. 어디에도 맞지 않으면 "unknown". JSON만 출력.
-{choices}
-출력: {{"scope":"..."}}
-
-{text}
-"""
 
 def condensed(msgs, cap=8000):
     out, n = [], 0
@@ -141,6 +171,11 @@ def ingest(con, cfg, files, log=print, scope_of=None):
         st['changed' if row else 'new'] += 1
         stored = con.execute('SELECT role, ts, content FROM messages WHERE session_id=? ORDER BY seq', (sid,)).fetchall()
         k = diverge(stored, msgs)
+        if k < len(stored):                      # masking rules changed since these were stored? that is not a change
+            _, pieces = realign(con, sid, T.read(f, masked=False)['messages'])
+            if pieces: _remask_decisions(con, pieces, [sid])
+            stored = con.execute('SELECT role, ts, content FROM messages WHERE session_id=? ORDER BY seq', (sid,)).fetchall()
+            k = diverge(stored, msgs)
         if k < len(stored):                      # the conversation changed before its end (pi /tree, /fork): redo from k
             st['rewound'] = st.get('rewound', 0) + 1; st['abandoned'] = st.get('abandoned', 0) + rewind(con, sid, k)
         existing = k

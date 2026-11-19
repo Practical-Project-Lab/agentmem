@@ -78,6 +78,8 @@ def _plan(cfg, files):
         t = T.read(f); sid = t['session_id']; old = stored(sid)
         if not t['messages'] and sid not in sess: continue                  # ingest skips empty transcripts
         k = DS.diverge([m[1:] for m in old], t['messages'])                 # same point ingest rewinds / appends from
+        if k < len(old) and con:                                            # a masking change is not a rewind (as in ingest)
+            k = min(len(t['messages']), DS.realign(con, sid, T.read(f, masked=False)['messages'], write=False)[0])
         wm = sess[sid][0] if sid in sess else -1
         sess[sid] = [min(wm, k - 1), old[:k] + [(i, r, ts, x) for i, (r, ts, x) in enumerate(t['messages'][k:], start=k)]]
     chars = wins = 0
@@ -172,15 +174,31 @@ def split(cfg, log=print):
     dense.pt is not copied (rebuilt by the next update / serve). No LLM."""
     root = cfg.root(); dsrc, esrc = os.path.join(root, 'decisions.db'), os.path.join(root, 'episodes.db')
     if not os.path.exists(dsrc): raise SystemExit(f'nothing to split: {dsrc} not found')
-    src = sqlite3.connect(dsrc)
-    names = sorted({p for (p,) in src.execute('SELECT DISTINCT project FROM sessions')} | {s_ for (s_,) in src.execute('SELECT DISTINCT scope FROM decisions')})
-    routes = dict(src.execute('SELECT raw_path, project FROM sessions')); src.close()
-    out = {}
+    out, routes = split_store(cfg, dsrc, esrc, log)
+    json.dump(routes, open(cfg.root('routes.json'), 'w'), ensure_ascii=False, indent=0)
+    bk = cfg.root('_single_backup'); os.makedirs(bk, exist_ok=True)
+    for f in ('decisions.db', 'episodes.db', 'dense.pt', 'decisions.db-wal', 'decisions.db-shm', 'episodes.db-wal', 'episodes.db-shm'):
+        if os.path.exists(cfg.root(f)): shutil.move(cfg.root(f), os.path.join(bk, f))
+    return {'projects': out, 'backup': bk}
+
+def split_store(cfg, dsrc, esrc, log=print):
+    """copy one store holding several projects into cfg.for_project(name) for each of them (split, and stores two
+    colliding project names wrote into: config.migrate_folders). -> ({project: counts}, {raw_path: project})"""
+    names, routes, out = set(), {}, {}
+    if os.path.exists(dsrc):
+        src = sqlite3.connect(dsrc)
+        names = {p for (p,) in src.execute('SELECT DISTINCT project FROM sessions')} | {s_ for (s_,) in src.execute('SELECT DISTINCT scope FROM decisions')}
+        routes = dict(src.execute('SELECT raw_path, project FROM sessions')); src.close()
+    if os.path.exists(esrc):                       # episodes carry the project too (sessions.repo_id, per-project layout)
+        src = sqlite3.connect(esrc); names |= {p for (p,) in src.execute('SELECT DISTINCT repo_id FROM sessions') if p}; src.close()
+    names = sorted(names, key=lambda n: n or '')
     for name in names:
         pc = cfg.for_project(name or 'unknown'); dd, ed = pc.p('decisions.db'), pc.p('episodes.db'); os.makedirs(pc.p(), exist_ok=True)
         for path in (dd, ed):
             if os.path.exists(path): raise SystemExit(f'{path} already exists; not overwritten')
-        _copy(dsrc, dd); con = sqlite3.connect(dd)
+        if not os.path.exists(dsrc): DS.connect(dd).close()
+        else: _copy(dsrc, dd)
+        con = sqlite3.connect(dd)
         con.executescript("""
           DELETE FROM sessions WHERE coalesce(project,'') <> :p;
           DELETE FROM messages WHERE session_id NOT IN (SELECT session_id FROM sessions);
@@ -203,7 +221,8 @@ def split(cfg, log=print):
         con.close()
         if os.path.exists(esrc):
             _copy(esrc, ed); econ = ES.connect(ed)
-            sids = [s_ for (s_,) in sqlite3.connect(dd).execute('SELECT session_id FROM sessions')]
+            sids = {s_ for (s_,) in sqlite3.connect(dd).execute('SELECT session_id FROM sessions')}
+            sids |= {s_ for (s_,) in econ.execute('SELECT session_id FROM sessions WHERE repo_id=?', (name,))}
             econ.execute('CREATE TEMP TABLE keep (session_id TEXT PRIMARY KEY)'); econ.executemany('INSERT INTO keep VALUES (?)', [(x,) for x in sids])
             econ.executescript("""
               DELETE FROM episodes WHERE session_id NOT IN (SELECT session_id FROM keep);
@@ -214,11 +233,7 @@ def split(cfg, log=print):
               DELETE FROM ingest_state WHERE session_id NOT IN (SELECT session_id FROM keep);""")
             econ.commit(); econ.execute('VACUUM'); out[name]['episodes'] = econ.execute('SELECT count(*) FROM episodes').fetchone()[0]; econ.close()
         log(f'{name}: {out[name]} -> {pc.p()}')
-    json.dump(routes, open(cfg.root('routes.json'), 'w'), ensure_ascii=False, indent=0)
-    bk = cfg.root('_single_backup'); os.makedirs(bk, exist_ok=True)
-    for f in ('decisions.db', 'episodes.db', 'dense.pt', 'decisions.db-wal', 'decisions.db-shm', 'episodes.db-wal', 'episodes.db-shm'):
-        if os.path.exists(cfg.root(f)): shutil.move(cfg.root(f), os.path.join(bk, f))
-    return {'projects': out, 'backup': bk}
+    return out, routes
 
 def _copy(a, b):
     s, d = sqlite3.connect(a), sqlite3.connect(b)

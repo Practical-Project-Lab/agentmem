@@ -42,7 +42,7 @@ def _sig(pc):
 
 def _open(pc, D):
     ddb = pc.p('decisions.db')
-    st = {'db': pc.p('episodes.db'), 'ddb': ddb if os.path.exists(ddb) else None, 'ep_idx': None, 'dec_idx': None, 'sig': None}
+    st = {'db': pc.p('episodes.db'), 'ddb': ddb if os.path.exists(ddb) else None, 'ep_idx': None, 'dec_idx': None, 'sig': None, 'path': pc.p()}
     S.connect(st['db']).close()                                  # connect() also re-masks a store masked with older rules
     if st['ddb']:
         from .decisions import store as DS
@@ -65,49 +65,54 @@ def refresh(force=False):
         _refresh['at'] = time.time()
         try: now = cfg.stores()
         except OSError: return
-        changed = set(now) != set(STORES)
+        old = STORES; new = {}
         for name, pc in now.items():
-            st = STORES.get(name)
-            if st is None or st['sig'] != _sig(pc):
-                STORES[name] = _open(pc, _refresh['dense'])      # replaced whole: requests in flight keep the old dict
-        for name in [n for n in STORES if n not in now]: del STORES[name]
-        if changed: _where.clear()
+            st = old.get(name)
+            new[name] = st if st is not None and st['sig'] == _sig(pc) and st['path'] == pc.p() else _open(pc, _refresh['dense'])
+        _set_stores(new)                                         # a new dict: requests iterating the old one are not disturbed
+        if set(new) != set(old): _where.clear()
+
+def _set_stores(new):
+    global STORES
+    STORES = new
+
+def _pin(stores, name):
+    """the request keeps this store (its dict) to the end, whatever a refresh does meanwhile"""
+    _cur.name = name; _cur.store = stores[name]; return name
 
 def select(name=None):
     """pick the store for this request"""
     refresh()
     if name and name not in STORES: refresh(force=True)          # created by an update a moment ago
-    if name and name in STORES: _cur.name = name; return name
-    if len(STORES) == 1: _cur.name = next(iter(STORES)); return _cur.name      # one store: scope stays a filter
-    if not STORES: raise ApiError(503, 'INDEX_UNAVAILABLE', 'no project store yet: run agentmem update')
-    if name: raise bad(f'unknown scope {name!r}; projects: {sorted(STORES)}')
-    raise bad(f'scope is required when the server holds several projects: one of {sorted(STORES)}')
+    stores = STORES                                              # one snapshot for this request
+    if name and name in stores: return _pin(stores, name)
+    if len(stores) == 1: return _pin(stores, next(iter(stores)))  # one store: scope stays a filter
+    if not stores: raise ApiError(503, 'INDEX_UNAVAILABLE', 'no project store yet: run agentmem update')
+    if name: raise bad(f'unknown scope {name!r}; projects: {sorted(stores)}')
+    raise bad(f'scope is required when the server holds several projects: one of {sorted(stores)}')
 
 def current():
-    name = getattr(_cur, 'name', None)
-    if name not in STORES: select(None); name = _cur.name
-    return STORES[name]
+    st = getattr(_cur, 'store', None)
+    if st is None: select(None); st = _cur.store
+    return st
 
 _where = {}
 def locate(session_id):
     """pick the store that holds this session (episode / session lookups by id)"""
     refresh()
     if len(STORES) <= 1 or not session_id: return select(None)
-    if session_id not in _where:
-        for name, st in STORES.items():
+    def find(stores):
+        name = _where.get(session_id)
+        if name in stores: return name
+        for name, st in stores.items():
             con = sqlite3.connect(st['db'])
             try: hit = con.execute('SELECT 1 FROM sessions WHERE session_id=?', (session_id,)).fetchone()
             finally: con.close()
-            if hit: _where[session_id] = name; break
-    if session_id not in _where:
-        refresh(force=True)
-        for name, st in STORES.items():
-            con = sqlite3.connect(st['db'])
-            try: hit = con.execute('SELECT 1 FROM sessions WHERE session_id=?', (session_id,)).fetchone()
-            finally: con.close()
-            if hit: _where[session_id] = name; break
-    if session_id not in _where: raise ApiError(404, 'NOT_FOUND', f'session {session_id} not found in any project')
-    return select(_where[session_id])
+            if hit: _where[session_id] = name; return name
+    stores = STORES; name = find(stores)
+    if name is None: refresh(force=True); stores = STORES; name = find(stores)
+    if name is None: raise ApiError(404, 'NOT_FOUND', f'session {session_id} not found in any project')
+    return _pin(stores, name)
 DENSE_K = 50                     # dense candidates per search, fused with the BM25 list by RRF
 _log_lock = threading.Lock()
 
@@ -498,12 +503,12 @@ def setup(cfg, llm_on=True, dense_on=True, log=True):
     if cfg.legacy_single():
         raise SystemExit(f'{cfg.root()} holds a single-folder store: run `agentmem split`, or set [data] layout = "single"')
     dict.update(CFG, cfg=cfg, llm=llm_on, log=cfg.root('query_log.jsonl') if (log and cfg['server']['log']) else None)
-    STORES.clear(); _where.clear(); _cur.name = None
+    _set_stores({}); _where.clear(); _cur.name = None; _cur.store = None
     from .config import setup_dense
     D = setup_dense(cfg) if dense_on else None
     if D is None: print('dense retrieval off (BM25 only)', flush=True)
     _refresh.update(dense=D, at=0.0)
-    for name, pc in cfg.stores().items(): STORES[name] = _open(pc, D)
+    _set_stores({name: _open(pc, D) for name, pc in cfg.stores().items()})
     _refresh['at'] = time.time()
 
 def serve(cfg, host=None, port=None, llm_on=True, dense_on=True, log=True):

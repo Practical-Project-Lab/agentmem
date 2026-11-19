@@ -37,13 +37,35 @@ def legacy_folder(name):
     return re.sub(r'[^\w.\-]+', '_', (name or 'unknown').replace('/', '__')).strip('._') or 'unknown'
 
 def folder(name):
-    """project name -> folder name, one-to-one. A name that maps back from its readable form keeps it (owner/repo ->
-    owner__repo, todoapp -> todoapp); any other name gets a hash of the exact name (owner__repo -> owner__repo~1a2b3c4d,
+    """project name -> folder name, one-to-one even on case-insensitive file systems (macOS, Windows). A name whose
+    readable form maps back to it and is plain lower-case ASCII keeps it (owner/repo -> owner__repo, todoapp ->
+    todoapp); any other name gets a hash of the exact name (owner__repo -> owner__repo~1a2b3c4d, Demo -> Demo~...,
     "a b" -> a_b~...). Readable folders never contain "~", so the two kinds cannot collide either."""
     import hashlib
     name = name or 'unknown'; base = legacy_folder(name)
-    if base.replace('__', '/') == name: return base
+    if base.isascii() and base == base.lower() and base.replace('__', '/') == name: return base
     return f"{base}~{hashlib.sha256(name.encode()).hexdigest()[:8]}"
+
+def _projects_in(path):
+    """project names the stores in a folder actually hold (decisions: sessions.project, episodes: sessions.repo_id)"""
+    import sqlite3
+    out = set()
+    for db, q in (('decisions.db', 'SELECT DISTINCT project FROM sessions'), ('episodes.db', 'SELECT DISTINCT repo_id FROM sessions')):
+        f = os.path.join(path, db)
+        if not os.path.exists(f): continue
+        con = sqlite3.connect(f, timeout=30)          # not mode=ro: a read-only open of a store being created breaks its writer
+        try: out |= {n for (n,) in con.execute(q) if n}
+        except sqlite3.Error: pass
+        finally: con.close()
+    return out
+
+_HOLDS = {}                            # folder -> (mtimes, project names): stores() runs on every server refresh
+
+def holds(path):
+    sig = tuple(os.stat(f).st_mtime_ns if os.path.exists(f) else 0
+                for f in (os.path.join(path, x) for x in ('decisions.db', 'decisions.db-wal', 'episodes.db', 'episodes.db-wal')))
+    if _HOLDS.get(path, (None,))[0] != sig: _HOLDS[path] = (sig, _projects_in(path))
+    return _HOLDS[path][1]
 
 class Config(dict):
     path = None
@@ -56,11 +78,12 @@ class Config(dict):
         return os.path.join(self['data'].get('root') or self['data']['dir'], *parts)
     @property
     def per_project(self): return self['data']['layout'] == 'per_project'
-    def for_project(self, name):
-        """view of the config whose data dir is the project's folder (same object for layout = single)"""
+    def for_project(self, name, d=None):
+        """view of the config whose data dir is the project's folder (same object for layout = single).
+        d: the folder that holds it now, when that is not folder(name) yet (a store migrate_folders has not moved)"""
         if not self.per_project: return self
         c = Config(copy.deepcopy(dict(self))); c.path = self.path; c.project = name
-        c['data']['root'] = self.root(); c['data']['dir'] = self.root(folder(name))   # created on first write
+        c['data']['root'] = self.root(); c['data']['dir'] = self.root(d or folder(name))   # created on first write
         return c
     def known(self):
         """project names: [[projects]] and every name routes.json assigned"""
@@ -70,30 +93,49 @@ class Config(dict):
             import json
             names += [n for n in json.load(open(routes)).values() if n]
         return list(dict.fromkeys(names))
+    def _folders(self):
+        root = self.root()
+        return [d for d in (sorted(os.listdir(root)) if os.path.isdir(root) else [])
+                if not d.startswith('_') and (os.path.exists(self.root(d, 'decisions.db')) or os.path.exists(self.root(d, 'episodes.db')))]
     def migrate_folders(self, log=print):
-        """stores written under legacy_folder() names: move each to its folder() name. A legacy folder that two known
-        projects shared holds both projects' data, so it is left alone and reported (-> list of such folders)."""
+        """stores in folders that are not folder(project) (the names before the collision fix): a folder holding one
+        project moves to its folder; a folder holding several projects (two names that collided wrote into it) goes
+        to _mixed/ and is split into one store per project, as `agentmem split` does. -> folders that were split"""
         if not self.per_project: return []
-        names = self.known(); shared = []
-        for n in names:
-            old, new = legacy_folder(n), folder(n)
-            if old == new or not os.path.isdir(self.root(old)) or os.path.exists(self.root(new)): continue
-            owners = [m for m in names if legacy_folder(m) == old]
-            if len(owners) > 1 or any(folder(m) == old for m in names):
-                if old not in shared: shared.append(old); log(f'warning: {self.root(old)} holds several projects ({", ".join(sorted(owners))}); '
-                                                              'it is kept as is, new data goes to one folder per project')
-                continue
-            os.rename(self.root(old), self.root(new)); log(f'moved {self.root(old)} -> {self.root(new)} (project {n!r})')
-        return shared
+        import time
+        mixed = []
+        for d in self._folders():
+            ps = holds(self.root(d))
+            if len(ps) == 1:
+                n = next(iter(ps)); new = folder(n)
+                if new == d: continue
+                if os.path.exists(self.root(new)) and not os.path.samefile(self.root(new), self.root(d)):
+                    log(f'warning: {self.root(d)} holds project {n!r} but {self.root(new)} exists too; left as is'); continue
+                os.rename(self.root(d), self.root(new)); log(f'moved {self.root(d)} -> {self.root(new)} (project {n!r})')
+            elif len(ps) > 1:
+                busy = [folder(n) for n in ps if os.path.exists(self.root(folder(n))) and not os.path.samefile(self.root(folder(n)), self.root(d))]
+                if busy: log(f'warning: {self.root(d)} holds several projects ({", ".join(sorted(ps))}) and {", ".join(busy)} exist; '
+                             'it is not served until they are merged by hand'); continue
+                q = self.root('_mixed', f'{d}-{time.strftime("%Y%m%dT%H%M%S")}'); os.makedirs(os.path.dirname(q), exist_ok=True)
+                os.rename(self.root(d), q)
+                from .pipeline import split_store
+                split_store(self, os.path.join(q, 'decisions.db'), os.path.join(q, 'episodes.db'), log)
+                log(f'{self.root(d)} held {len(ps)} projects ({", ".join(sorted(ps))}): split into one folder each, original kept in {q}')
+                mixed.append(d)
+        return mixed
     def stores(self):
-        """{project name: per-project config} for every project folder that holds a store; layout single -> {'': self}"""
+        """{project name: per-project config} for every folder that holds one project's store; layout single ->
+        {'': self}. A folder that holds several projects (written before the collision fix) is not served: its search
+        results would mix projects. `agentmem update` splits it (migrate_folders)."""
         if not self.per_project: return {'': self}
         names = {folder(n): n for n in self.known()}
         out = {}
-        for d in (sorted(os.listdir(self.root())) if os.path.isdir(self.root()) else []):
-            if d.startswith('_'): continue              # _single_backup etc.
-            if os.path.exists(self.root(d, 'decisions.db')) or os.path.exists(self.root(d, 'episodes.db')):
-                out[names.get(d, d)] = self.for_project(names.get(d, d))
+        for d in self._folders():
+            ps = holds(self.root(d))
+            if len(ps) > 1: continue
+            name = next(iter(ps)) if ps else names.get(d, d)
+            if name in out and folder(name) != d: continue          # the migrated folder wins over a leftover
+            out[name] = self.for_project(name, d)
         return out
     def legacy_single(self):
         """per_project layout configured, but the root still holds a single-layout store"""

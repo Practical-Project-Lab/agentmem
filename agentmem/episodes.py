@@ -491,11 +491,11 @@ def build_codex(lines, sid):
         for k in ('final_answer', 'progress', 'aborted'): e.pop(k, None)
     return eps, {'compactions': compactions, 'model_changes': model_changes, 'session_id': sid}
 
-def to_episode(e, agent, repo, transcript_path):
+def to_episode(e, agent, repo, transcript_path, masked=True):
     """internal record -> api Episode (all detail levels; the API layer drops levels that were not requested)."""
     reply = e['final_text'] or ''
     model = e['models'].most_common(1)[0][0] if e['models'] else e['model_at_start']
-    return mask_deep({                         # same masking as the decision store (agentmem/mask.py)
+    return (mask_deep if masked else (lambda x: x))({   # same masking as the decision store (agentmem/mask.py)
         'episode_id': e['episode_id'], 'session_id': e['session_id'],
         'project': {'path': e['cwd'].most_common(1)[0][0] if e['cwd'] else None, 'repo_id': repo},
         'time': {'start': e['ts'][0], 'end': e['ts'][1]},
@@ -511,7 +511,8 @@ def to_episode(e, agent, repo, transcript_path):
         'modifications': e['mods'],
         'source': {'agent': agent, 'model': model, 'transcript_path': transcript_path, 'compactions': e['compactions']}})
 
-def build(raw_path, repo=None, with_session=False):
+def build(raw_path, repo=None, with_session=False, masked=True):
+    """masked=False: the episodes before masking (episode_store.remask finds what older masking rules left visible)"""
     lines = []
     for l in open(raw_path, encoding='utf-8', errors='replace'):
         if not l.strip(): continue
@@ -527,7 +528,7 @@ def build(raw_path, repo=None, with_session=False):
         eps, meta = build_omp(pi_to_omp(lines) if agent == 'pi' else lines, sid); sid = meta.pop('session_id')
     else:
         eps, meta = build_claude_code(lines, sid)
-    out = [to_episode(e, agent, repo, raw_path) for e in eps]
+    out = [to_episode(e, agent, repo, raw_path, masked) for e in eps]
     if not with_session: return out
     ts = [d.get('timestamp') for d in lines if d.get('timestamp')]
     session = {'session_id': sid, 'agent': agent, 'repo_id': repo, 'transcript_path': raw_path,
