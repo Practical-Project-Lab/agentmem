@@ -50,8 +50,7 @@ class Config(dict):
         """view of the config whose data dir is the project's folder (same object for layout = single)"""
         if not self.per_project: return self
         c = Config(copy.deepcopy(dict(self))); c.path = self.path; c.project = name
-        c['data']['root'] = self.root(); c['data']['dir'] = self.root(folder(name))
-        os.makedirs(c['data']['dir'], exist_ok=True)
+        c['data']['root'] = self.root(); c['data']['dir'] = self.root(folder(name))   # created on first write
         return c
     def stores(self):
         """{project name: per-project config} for every project folder that holds a store; layout single -> {'': self}"""

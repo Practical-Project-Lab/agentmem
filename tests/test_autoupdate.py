@@ -63,5 +63,54 @@ class PiInit(unittest.TestCase):
         finally: P.update = saved
         self.assertEqual(len(out), 2); self.assertFalse(os.path.exists(cfg.root('.update.pending')))
 
+class ReviewFixes(unittest.TestCase):
+    """review of #9: a request right after the last check is not lost; --plan stays read-only; emoji / Korean paths"""
+    def setUp(self):
+        self.home = tempfile.mkdtemp(); self.saved = os.environ['HOME']; os.environ['HOME'] = self.home
+        p = os.path.join(self.home, 'agentmem.toml')
+        open(p, 'w').write(f'[data]\ndir = "data"\n[[sources]]\npath = "{FIX}/claude"\n[[projects]]\nname = "todoapp"\nmatch = ["/work/todoapp"]\n'
+                           '[episodes]\nsummaries = false\n[dense]\nenabled = false\n')
+        self.cfg = C.load(p); self.path = p
+    def tearDown(self): os.environ['HOME'] = self.saved; shutil.rmtree(self.home)
+
+    def test_request_after_last_check(self):
+        from contextlib import contextmanager
+        real, calls, fired = AU.lock, [], []
+        @contextmanager
+        def late(cfg):
+            with real(cfg):
+                yield
+                if not fired:                  # holder checked for a note and is about to release: a request arrives now
+                    fired.append(1); self.assertIsNone(AU.run(cfg, NO_LLM, if_idle=True, log=lambda *a: None))
+        saved = P.update; P.update = lambda c, st, log: (calls.append(1), (len(calls), {'total': {}}))[1]; AU.lock = late
+        try: out = AU.run(self.cfg, NO_LLM, log=lambda *a: None)
+        finally: P.update = saved; AU.lock = real
+        self.assertEqual(len(calls), 2); self.assertEqual(len(out), 2)              # the late request got its pass
+        self.assertFalse(os.path.exists(self.cfg.root('.update.pending')))
+
+    def test_requester_takes_over_a_finished_holder(self):
+        open(self.cfg.root('.update.pending'), 'w').write('x')                     # a note left by an earlier request
+        calls = []; saved = P.update; P.update = lambda c, st, log: (calls.append(st), (1, {'total': {}}))[1]
+        try: out = AU.run(self.cfg, ['ingest'], if_idle=True, log=lambda *a: None)
+        finally: P.update = saved
+        self.assertEqual((len(out), calls), (1, [['ingest']]))                        # --only reaches the run
+
+    def test_plan_is_read_only(self):
+        r = cli(self.home, '-c', self.path, 'update', '--plan', '--if-idle', '--only', 'ingest')
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertIn('new_or_changed', r.stdout)
+        self.assertEqual([os.path.join(d, f) for d, _, fs in os.walk(self.cfg.root()) for f in fs if '.db' in f], [])  # nothing written
+        self.assertNotEqual(cli(self.home, '-c', self.path, 'update', '--if-idle', '--only', 'nope').returncode, 0)
+
+    def test_emoji_and_korean_paths(self):
+        repo = os.path.join(self.home, '작업', '앱🚀'); os.makedirs(os.path.join(repo, '.git'))
+        sess = os.path.join(self.home, '.pi', 'agent', 'sessions', '--x--'); os.makedirs(sess)
+        lines = open(PI).read().splitlines(); h = json.loads(lines[0]); h['cwd'] = repo
+        open(os.path.join(sess, '2026-03-07T09-00-00_dddddddd-0000-4000-8000-000000000004.jsonl'), 'w').write('\n'.join([json.dumps(h)] + lines[1:]) + '\n')
+        self.assertEqual(cli(self.home, 'init', '--agent', 'pi').returncode, 0)
+        cfg = C.load(os.path.join(self.home, '.agentmem', 'agentmem.toml'))
+        self.assertEqual([(p['name'], p['match']) for p in cfg['projects']], [('앱🚀', [repo])])
+        r = cli(self.home, 'update', '--plan'); self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('앱🚀', json.loads(r.stdout)['projects'])
+
 if __name__ == '__main__':
     unittest.main()

@@ -106,7 +106,7 @@ class Index:
 # ---------------------------------------------------------------- the two tables the server uses
 def decision_rows(dcon):
     """same text as dedup.export / the evaluation bundles: 'decision | quote'"""
-    return [(d, f'{t} | {q or ""}') for d, t, q in dcon.execute('SELECT decision_id, decision, quote FROM decisions')]
+    return [(d, f'{t} | {q or ""}') for d, t, q in dcon.execute("SELECT decision_id, decision, quote FROM decisions WHERE coalesce(status,'')<>'abandoned'")]
 
 def episode_rows(con):
     return [(e, f'{(r or "")[:1500]}\n{s or ""}'.strip()) for e, r, s in con.execute('SELECT episode_id, request, summary FROM episodes')]

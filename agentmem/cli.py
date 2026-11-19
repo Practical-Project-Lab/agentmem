@@ -138,17 +138,18 @@ def main(argv=None):
         from . import pipeline as P
         if not cfg['sources']: sys.exit('no [[sources]] in the config')
         from . import autoupdate as AU
+        stages = [x.strip() for x in a.only.split(',')] if a.only else None
+        if stages and set(stages) - set(P.STAGES): sys.exit(f'unknown stage; choose from {P.STAGES}')
+        if a.plan:                                     # always read-only, whatever else is given
+            print(json.dumps(P.plan(cfg), ensure_ascii=False, indent=1)); return
         if a.if_idle:                                  # hooks: no prompt, no plan print, never two updates at once
-            out = AU.run(cfg, None, if_idle=True, log=lambda m: print(m, file=sys.stderr))
+            out = AU.run(cfg, stages, if_idle=True, log=lambda m: print(m, file=sys.stderr))
             if out: print(json.dumps({'passes': len(out), 'step': out[-1][0], **out[-1][1].get('total', {})}, ensure_ascii=False))
             return
         p = P.plan(cfg); print(json.dumps(p, ensure_ascii=False, indent=1))
-        if a.plan: return
         if not a.yes and p['new_or_changed'] and sys.stdin.isatty():
             if input(f'process {p["new_or_changed"]} transcripts (~{p["extract_windows_approx"]} extraction calls + judging) with '
                      f'{cfg["llm"]["backend"]} / {cfg["llm"]["model"]}? [y/N] ').strip().lower() != 'y': return
-        stages = [x.strip() for x in a.only.split(',')] if a.only else None
-        if stages and set(stages) - set(P.STAGES): sys.exit(f'unknown stage; choose from {P.STAGES}')
         try: out = AU.run(cfg, stages)
         except AU.Busy: sys.exit('another agentmem update is running on this data dir (use --if-idle to leave it the changes)')
         step, R = out[-1]

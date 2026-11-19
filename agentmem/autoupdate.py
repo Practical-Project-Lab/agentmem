@@ -11,6 +11,18 @@
 Only one update runs per data dir (lock file <data>/.update.lock).
 """
 import fcntl, glob, json, os, sys, time
+
+def toml_str(s):
+    """TOML basic string. json.dumps would write non-BMP characters (emoji) as surrogate pairs (\\ud83d...), which TOML
+    rejects; keep them as they are and escape only what TOML forbids raw (C0 controls, DEL, quote, backslash)."""
+    out = []
+    for ch in s:
+        o = ord(ch)
+        if ch == '"': out.append('\\"')
+        elif ch == '\\': out.append('\\\\')
+        elif o < 0x20 or o == 0x7f: out.append({'\n': '\\n', '\t': '\\t', '\r': '\\r'}.get(ch, f'\\u{o:04X}'))
+        else: out.append(ch)
+    return '"' + ''.join(out) + '"'
 from contextlib import contextmanager
 
 PI_SESSIONS = '~/.pi/agent/sessions'
@@ -32,25 +44,35 @@ def lock(cfg):
         try: fcntl.flock(fh, fcntl.LOCK_UN)
         finally: fh.close()
 
-def run(cfg, stages=None, if_idle=False, log=print, max_passes=5):
-    """update under the lock. if_idle: when busy, leave <data>/.update.pending and return None (the running update sees it
-    and does another pass, so changes made while it ran are not missed). -> list of (step, report) per pass"""
+def run(cfg, stages=None, if_idle=False, log=print, max_passes=20):
+    """update under the lock -> list of (step, report) per pass, or None when another process took the request.
+
+    if_idle: when busy, leave <data>/.update.pending, then try the lock once more. A request is never lost:
+      * the holder removes the note before each pass and, after releasing the lock, looks for it again; a note found
+        then means a request arrived after its last check, so it takes the lock again (or leaves it to whoever has it)
+      * the requester tries the lock after writing the note, so a holder that already finished is replaced by it
+    The extra pass uses the holder's stages."""
     from . import pipeline as P
     pending = cfg.root('.update.pending')
-    try:
-        with lock(cfg):
-            out = []
-            for _ in range(max_passes):
-                if os.path.exists(pending): os.remove(pending)
-                out.append(P.update(cfg, stages, log))
-                if not os.path.exists(pending): break
-                log('changes arrived during the update: one more pass')
-            return out
-    except Busy:
-        if not if_idle: raise
-        open(pending, 'w').write(time.strftime('%Y-%m-%dT%H:%M:%S') + '\n')
-        log('another update is running; it will pick these changes up')
-        return None
+    out, noted = [], False
+    while len(out) < max_passes:
+        try:
+            with lock(cfg):
+                while len(out) < max_passes:
+                    if os.path.exists(pending): os.remove(pending)
+                    out.append(P.update(cfg, stages, log))
+                    if not os.path.exists(pending): break
+                    log('changes arrived during the update: one more pass')
+        except Busy:
+            if out: return out                         # another process took the lock after ours: the note is its job
+            if not if_idle: raise
+            if noted:
+                log('another update is running; it will pick these changes up'); return None
+            open(pending, 'w').write(time.strftime('%Y-%m-%dT%H:%M:%S') + '\n'); noted = True
+            continue                                   # the holder may have just finished: try once more
+        if not os.path.exists(pending): return out
+        log('a request arrived as the update finished: one more pass')
+    return out
 
 def watch(cfg, interval=300, stages=None, log=print):
     """poll the sources every `interval` seconds; update when a transcript is new or changed"""
@@ -94,11 +116,11 @@ def pi_config(sessions_dir=PI_SESSIONS, data_dir='data'):
     from .cli import TEMPLATE
     sd = os.path.expanduser(sessions_dir)
     projects = pi_projects(sd) if os.path.isdir(sd) else []
-    block = ''.join(f'[[projects]]                       # {n} pi sessions\nname = {json.dumps(name)}\nmatch = [{json.dumps(root)}]\n\n'
+    block = ''.join(f'[[projects]]                       # {n} pi sessions\nname = {toml_str(name)}\nmatch = [{toml_str(root)}]\n\n'
                     for name, root, n in projects)
     src = (f'[[sources]]                        # pi (badlogic/pi-mono): only the active branch of each session is read\n'
-           f'path = {json.dumps(sessions_dir)}\nglob = "**/*.jsonl"\n\n')
-    text = TEMPLATE.replace('dir = "data"', f'dir = {json.dumps(data_dir)}', 1)
+           f'path = {toml_str(sessions_dir)}\nglob = "**/*.jsonl"\n\n')
+    text = TEMPLATE.replace('dir = "data"', f'dir = {toml_str(data_dir)}', 1)
     head, rest = text.split('\n[scope]', 1)
     return head.rstrip() + '\n\n' + src + block + '[scope]' + rest, projects
 
