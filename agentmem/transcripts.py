@@ -11,13 +11,9 @@ normalized message = (role, ts, text): only human-readable text (tool calls / re
 """
 import collections, fnmatch, glob, json, os, re
 from . import episodes as EP
+from .mask import SECRET, mask
 
 MAX_MSG = 20_000
-SECRET = [(re.compile(r'sk-[A-Za-z0-9_\-]{20,}'), '[MASKED_API_KEY]'),
-          (re.compile(r'(?i)\b(api[_-]?key|secret|token|password|passwd|pwd)\b(\s*[:=]\s*)\S+'), r'\1\2[MASKED]'),
-          (re.compile(r'gh[pousr]_[A-Za-z0-9]{30,}'), '[MASKED_GH_TOKEN]'), (re.compile(r'hf_[A-Za-z0-9]{30,}'), '[MASKED_HF_TOKEN]'),
-          (re.compile(r'AKIA[0-9A-Z]{16}'), '[MASKED_AWS_KEY]'),
-          (re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----'), '[MASKED_PRIVATE_KEY]')]
 SYSR = re.compile(r'<system-reminder>[\s\S]*?</system-reminder>')
 EXCLUDE = ('*/subagents/*',)          # Claude Code keeps subagent transcripts next to the session; they are not sessions
 
@@ -28,10 +24,6 @@ def find(cfg):
             if any(fnmatch.fnmatch(f, x) for x in tuple(s.get('exclude', [])) + EXCLUDE): continue
             if os.path.isfile(f): out.append(os.path.abspath(f))
     return list(dict.fromkeys(out))
-
-def mask(t):
-    for p, r in SECRET: t = p.sub(r, t)
-    return t
 
 def _clean(t):
     t = SYSR.sub('', t or '').strip()

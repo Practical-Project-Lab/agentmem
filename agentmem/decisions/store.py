@@ -91,6 +91,11 @@ def rewind(con, sid, k):
     con.execute('UPDATE sessions SET extracted_upto=min(extracted_upto, ?) WHERE session_id=?', (k - 1, sid))
     return len(gone)
 
+def diverge(stored, msgs):
+    """first index where the stored messages and the transcript's differ (= len of the shorter one when one extends
+    the other). ingest rewinds from here; update --plan counts the work from here."""
+    return next((i for i, (a, b) in enumerate(zip(stored, msgs)) if tuple(a) != tuple(b)), min(len(stored), len(msgs)))
+
 def ingest(con, cfg, files, log=print, scope_of=None):
     """scope_of(path) -> project already decided by the router (per-project layout); else scope_for() here"""
     st = dict(new=0, changed=0, unchanged=0, empty=0, messages_added=0, scope_by={})
@@ -111,7 +116,7 @@ def ingest(con, cfg, files, log=print, scope_of=None):
         st['scope_by'][how] = st['scope_by'].get(how, 0) + 1
         st['changed' if row else 'new'] += 1
         stored = con.execute('SELECT role, ts, content FROM messages WHERE session_id=? ORDER BY seq', (sid,)).fetchall()
-        k = next((i for i, (a, b) in enumerate(zip(stored, msgs)) if tuple(a) != tuple(b)), min(len(stored), len(msgs)))
+        k = diverge(stored, msgs)
         if k < len(stored):                      # the conversation changed before its end (pi /tree, /fork): redo from k
             st['rewound'] = st.get('rewound', 0) + 1; st['abandoned'] = st.get('abandoned', 0) + rewind(con, sid, k)
         existing = k

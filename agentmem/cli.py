@@ -13,7 +13,7 @@
   agentmem llm-check                 one tiny call through the configured backend (keys, model, cost)
   agentmem ask "question" [--scope NAME] [--purpose TEXT] [--json]
   agentmem doc "feature" [--purpose TEXT] [--scope NAME] [--files F ...] [--episodes ID ...] [--json]
-               [--generate [--source FILE ...] [--cond IR|I0] [--out doc.md]]
+               [--generate [--cond IR|I0] [--out doc.md]]
                                      handoff document (team template T3): material pack, or the written document
   agentmem serve [--host H] [--port P] [--no-llm] [--no-dense] [--no-log]      REST API + POST /mcp
   agentmem mcp [--no-llm] [--no-dense] [--no-log]                              MCP server on stdio (for agent plugins)
@@ -88,7 +88,7 @@ def main(argv=None):
     k.add_argument('--json', action='store_true'); k.add_argument('--no-dense', action='store_true')
     d = sub.add_parser('doc'); d.add_argument('feature'); d.add_argument('--purpose', default=''); d.add_argument('--scope')
     d.add_argument('--files', nargs='*', default=[]); d.add_argument('--episodes', nargs='*'); d.add_argument('--max-items', type=int, default=2)
-    d.add_argument('--json', action='store_true'); d.add_argument('--generate', action='store_true'); d.add_argument('--source', nargs='*', default=[])
+    d.add_argument('--json', action='store_true'); d.add_argument('--generate', action='store_true')
     d.add_argument('--cond', default='IR', choices=('IR', 'I0')); d.add_argument('--out'); d.add_argument('--no-dense', action='store_true')
     s = sub.add_parser('serve'); s.add_argument('--host'); s.add_argument('--port', type=int)
     for f in ('--no-llm', '--no-dense', '--no-log'): s.add_argument(f, action='store_true')
@@ -191,9 +191,8 @@ def main(argv=None):
     if a.cmd == 'doc':
         from . import server as SV, docpack as DP
         SV.setup(cfg, llm_on=True, dense_on=not a.no_dense, log=False)
-        src = '\n'.join(DP.numbered(os.path.relpath(f), open(f, encoding='utf-8', errors='replace').read()) for f in a.source) or None
         try: _, out = SV.document_pack({'feature': a.feature, 'purpose': a.purpose, 'scope': a.scope, 'files': a.files, 'episode_ids': a.episodes,
-                                        'max_items': a.max_items, 'render': True, 'generate': a.generate, 'source': src, 'cond': a.cond, 'caller': 'cli'})
+                                        'max_items': a.max_items, 'render': True, 'generate': a.generate, 'cond': a.cond, 'caller': 'cli'})
         except SV.ApiError as e: sys.exit(f'{e.code}: {e.msg}')
         if a.json: print(json.dumps(out, ensure_ascii=False, indent=1, default=str))
         elif a.generate: print(out['document'])

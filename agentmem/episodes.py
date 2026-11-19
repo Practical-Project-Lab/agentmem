@@ -18,6 +18,7 @@ usage: .venv/bin/python episodes.py RAW.jsonl [--repo owner/name] [--llm] [--wit
   --with-session : {"session": Session, "episodes": [Episode, ...]}  (compactions, model changes; see Session in openapi)
 """
 import datetime, json, os, re, sys, argparse, collections
+from .mask import mask_deep
 
 CATEGORIES = {  # fixed list shared by query classification and episode classification
     'feature': '기능 구현', 'bugfix': '버그 수정', 'refactor': '리팩터링', 'test': '테스트',
@@ -262,6 +263,7 @@ def build_omp(lines, sid):
 # also carry injected context (AGENTS.md, environment, permissions) and are used only when neither exists.
 CODEX_INJECTED = ('<environment_context', '<user_instructions', '# AGENTS.md', '<INSTRUCTIONS>', '<permissions', '<collaboration_mode',
                   '<user_shell_command', '<skill', '<codex_internal', '<turn_aborted', '<subagent_notification', '<goal_context')
+TOOL_ITEMS = ('function_call', 'custom_tool_call', 'local_shell_call', 'function_call_output', 'custom_tool_call_output')
 CODEX_SHELL = {'exec_command', 'shell_command', 'shell', 'local_shell_call', 'container.exec'}
 
 MEM_CITE = re.compile(r'\s*<oai-mem-citation>[\s\S]*?</oai-mem-citation>\s*')
@@ -334,9 +336,9 @@ def codex_stream(lines):
     # turns start at task_started (turn_context in logs without it). In a turn that has a typed record (user_message
     # event, UserMessage item), response_item user messages are model input -- copies or injected context -- not requests.
     start = 'task_started' if any(ev(d) == 'task_started' for d in lines) else 'turn_context'
-    turn_of, n, with_typed = [], 0, set()
-    for d in lines:
-        if ev(d) == start or (start == 'turn_context' and d.get('type') == 'turn_context'): n += 1
+    turn_of, n, with_typed, turn_start = [], 0, set(), {0: 0}
+    for seq, d in enumerate(lines):
+        if ev(d) == start or (start == 'turn_context' and d.get('type') == 'turn_context'): n += 1; turn_start[n] = seq
         turn_of.append(n)
         if typed(d): with_typed.add(n)
     raw = []
@@ -361,18 +363,21 @@ def codex_stream(lines):
             text = (text or '').strip()
             if not text or text.startswith(CODEX_INJECTED + SYNTHETIC_PREFIXES): continue
         if kind == 'assistant' and not text: continue
-        raw.append({'seq': seq, 'ts': ts, 'kind': kind, 'text': text, 'phase': phase})
+        raw.append({'seq': seq, 'ts': ts, 'kind': kind, 'text': text, 'phase': phase, 'turn': turn_of[seq]})
     out, dropped, users = [], [], []
     for r in raw:
         if r['kind'] == 'rollback':
             n = r['text']
             if n <= 0 or not users: continue
-            start = users[-n] if n <= len(users) else users[0]
+            u = users[-n] if n <= len(users) else users[0]
+            prev = max([x for x in users if x < u], default=None)
+            # the whole turn (its task_started / turn_context lines too), unless an earlier request shares that turn
+            start = u if prev is not None and turn_of[prev] == turn_of[u] else turn_start[turn_of[u]]
             out = [x for x in out if x['seq'] < start]; users = [u for u in users if u < start]
             dropped.append((start, r['seq'])); continue
         if r['kind'] in ('user', 'assistant'):                    # the same message written by two log generations
-            t0 = _secs(r['ts'])
-            twin = next((x for x in reversed(out[-8:]) if x['kind'] == r['kind'] and x['text'] == r['text']
+            t0 = _secs(r['ts'])                                   # (same turn only: a repeated request is a new turn)
+            twin = next((x for x in reversed(out[-8:]) if x['kind'] == r['kind'] and x['text'] == r['text'] and x['turn'] == r['turn']
                          and (t0 is None or _secs(x['ts']) is None or abs(t0 - _secs(x['ts'])) <= SAME_WINDOW_S)), None)
             if twin is not None:
                 between = [x for x in out if x['seq'] > twin['seq']]
@@ -425,14 +430,15 @@ def build_codex(lines, sid):
             continue
         r = at.get(seq)
         if r and r['kind'] == 'user':
-            if cur and cur['prompt'] == r['text'] and not cur['assistant_ids'] and not cur['L3']: eps.pop()   # sent again before any work
             cur = _new_episode(sid, len(eps) + 1, r['text'], ts, seq, model); eps.append(cur)
             cur.update(final_answer=False, progress='', aborted=False)
             if cwd: cur['cwd'][cwd] += 1
             continue
         if cur is None: continue
-        if ts: cur['ts'][1] = ts
-        cur['seq'][1] = seq
+        if r or (t == 'response_item' and p.get('type') in TOOL_ITEMS) or ev(d) == 'patch_apply_end' or \
+           (ev(d) == 'item_completed' and (p.get('item') or {}).get('type') in ('FileChange', 'CommandExecution')):
+            if ts: cur['ts'][1] = ts                                # the turn ends at its last reply / tool record, not at
+            cur['seq'][1] = seq                                     # bookkeeping events before the next request
         if r and r['kind'] == 'assistant':
             cur['assistant_ids'].add(seq)
             if model: cur['models'][model] += 1
@@ -489,7 +495,7 @@ def to_episode(e, agent, repo, transcript_path):
     """internal record -> api Episode (all detail levels; the API layer drops levels that were not requested)."""
     reply = e['final_text'] or ''
     model = e['models'].most_common(1)[0][0] if e['models'] else e['model_at_start']
-    return {
+    return mask_deep({                         # same masking as the decision store (agentmem/mask.py)
         'episode_id': e['episode_id'], 'session_id': e['session_id'],
         'project': {'path': e['cwd'].most_common(1)[0][0] if e['cwd'] else None, 'repo_id': repo},
         'time': {'start': e['ts'][0], 'end': e['ts'][1]},
@@ -503,7 +509,7 @@ def to_episode(e, agent, repo, transcript_path):
             'L2': e['L2'],
             'L3': {'total': len(e['L3']), 'offset': 0, 'items': e['L3']}},
         'modifications': e['mods'],
-        'source': {'agent': agent, 'model': model, 'transcript_path': transcript_path, 'compactions': e['compactions']}}
+        'source': {'agent': agent, 'model': model, 'transcript_path': transcript_path, 'compactions': e['compactions']}})
 
 def build(raw_path, repo=None, with_session=False):
     lines = []

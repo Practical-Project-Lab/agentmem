@@ -157,7 +157,7 @@ agentmem serve --port 8765        # → http://127.0.0.1:8765/mcp
 
 ```bash
 agentmem doc "충돌 감지·해결" --purpose "새 담당자가 변경 내용과 남은 문제를 파악하도록" --scope monodreams
-agentmem doc "충돌 감지·해결" --purpose "..." --generate --source src/a.cs --out doc.md     # IR 조건 문서
+agentmem doc "충돌 감지·해결" --purpose "..." --generate --out doc.md     # IR 조건 문서
 ```
 
 REST `POST /v1/document_pack`, MCP `memory_doc_pack`, `/v1/answer`의 `want.template: "doc_t3"`로도 받을 수 있어요. 요청·응답과 팀 실험(I0 / I2 / IR) 대응은 [`docs/DOCUMENT.md`](docs/DOCUMENT.md)에 있어요.

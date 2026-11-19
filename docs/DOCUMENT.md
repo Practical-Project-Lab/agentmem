@@ -21,7 +21,7 @@
 ```bash
 agentmem doc "충돌 감지·해결" --purpose "새 담당자가 변경 내용과 남은 문제를 파악하도록" \
   --scope monodreams --files TransformCollisionDetectionSystem.cs            # 문서 팩 (프롬프트 블록으로 출력)
-agentmem doc "충돌 감지·해결" ... --generate --source src/a.cs src/b.cs --out doc.md   # 문서까지 생성
+agentmem doc "충돌 감지·해결" ... --generate --out doc.md   # 문서까지 생성
 ```
 
 ```json
@@ -65,7 +65,7 @@ POST /v1/answer             (결정 답변에 붙여 받기)
 - **규칙 7 추가:** [미확인] 항목은 단정하지 않고, [과거 정보, 현재 아님] 항목은 현재 동작으로 쓰지 않아요. 설계 의도는 이력의 설계 의도 항목에 적힌 것만 써요.
 - I2의 "[추가 실험 입력]" 자리에 `[추가 입력: 과거 작업 이력 (RAG)]` 블록(`render()`)이 들어가요.
 - `cond: "I0"`이면 팀의 I0_T3 프롬프트와 같아요(문서 팩 없음). 같은 기능으로 I0와 IR을 비교할 수 있어요.
-- **SOURCE:** `--source`로 준 파일(행 번호 `L0001:` 포함)을 써요. 주지 않으면 세션에 기록된 diff를 써요. 기록된 diff는 잘려 있을 수 있어서 실험에는 저장소 원본을 권장해요.
+- **SOURCE:** 대화 기록에 남은 diff만 써요. agentmem은 대화 기록만 다루기 때문에 저장소 파일을 직접 읽지 않아요. 기록된 diff는 잘려 있을 수 있어요.
 
 ## 5. 예: SWE-chat monodreams 충돌 수정 (세션 `ea3890fe`, IR, Haiku 5.5)
 - 비용 $0.009 (결정 분류 1번 + 문서 생성 1번), SOURCE는 기록된 diff.

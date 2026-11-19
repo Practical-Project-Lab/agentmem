@@ -167,3 +167,73 @@ class ReviewFixes(unittest.TestCase):
             _L('2026-03-13T09:10:01Z', 'response_item', _msg('user', '<codex_internal_context>goal: continue</codex_internal_context>', 'input_text')),
             _L('2026-03-13T09:10:09Z', 'response_item', _msg('assistant', '계속 진행했습니다.'))])
         self.assertEqual([e['messages']['L1']['request'] for e in self.episodes()], ['저장소는 SQLite로 하자'])
+
+# ------------------------------------------------------------------ review of #12 (66579de)
+def _turn(t0, request, reply, cmd_out, code, s=0):
+    """one Codex turn starting at t0 (YYYY-MM-DDTHH:MM) + s seconds: task_started, request, a test run, reply"""
+    at = lambda k: f'{t0}:{s + k:02d}Z'; cid = f'c{t0[-2:]}{s}'
+    return [_L(at(0), 'event_msg', {'type': 'task_started'}),
+            _L(at(1), 'event_msg', {'type': 'user_message', 'message': request}),
+            _L(at(2), 'response_item', {'type': 'function_call', 'name': 'exec_command', 'arguments': json.dumps({'cmd': 'pytest -q'}), 'call_id': cid}),
+            _L(at(3), 'response_item', {'type': 'function_call_output', 'call_id': cid, 'output': f'Process exited with code {code}\nOutput:\n{cmd_out}'}),
+            _L(at(4), 'response_item', _msg('assistant', reply)),
+            _L(at(5), 'event_msg', {'type': 'task_complete'})]
+
+class ReviewFixes2(unittest.TestCase):
+    setUp, tearDown, write, episodes = ReviewFixes.setUp, ReviewFixes.tearDown, ReviewFixes.write, ReviewFixes.episodes
+
+    def cfg(self):
+        p = os.path.join(self.tmp, 'agentmem.toml')
+        open(p, 'w').write(f'[data]\ndir = "data"\nlayout = "single"\n[[sources]]\npath = "{self.sess}"\nglob = "**/*.jsonl"\n'
+                           '[[projects]]\nname = "todoapp"\nmatch = ["/work/todoapp"]\n')
+        return C.load(p)
+
+    def test_p1_same_text_in_two_turns(self):
+        """the same request and the same reply within 15 s, in two turns: two episodes, each with its own outcome"""
+        self.write(HEAD + _turn('2026-03-13T09:00', 'Run the tests again.', 'Done.', '3 passed', 0)
+                        + _turn('2026-03-13T09:00', 'Run the tests again.', 'Done.', '1 failed', 1, s=8))
+        eps = self.episodes()
+        self.assertEqual([(e['messages']['L1']['request'], e['messages']['L1']['final_reply']) for e in eps], [('Run the tests again.', 'Done.')] * 2)
+        self.assertEqual([[m['outcome'] for m in e['modifications'] if m['kind'] == 'check'] for e in eps], [['passed'], ['failed']])
+        self.assertEqual([r for r, _, _ in T.read(self.f)['messages']], ['user', 'assistant', 'user', 'assistant'])
+
+    def test_p1_rolled_back_decision_not_in_episode(self):
+        """after a rollback the previous episode keeps its own end time, and its L1.decisions skip abandoned ones"""
+        from agentmem.decisions import store as DS
+        from agentmem import episode_store as ES
+        cfg = self.cfg(); con = DS.connect(cfg.p('decisions.db'))
+        a = _turn('2026-03-13T09:00', '저장소는 SQLite로 하자', 'SQLite로 구성했습니다.', 'ok', 0)
+        b = _turn('2026-03-13T09:10', '아니, PostgreSQL로 바꾸자', 'PostgreSQL로 바꿨습니다.', 'ok', 0)
+        self.write(HEAD + a + b); DS.ingest(con, cfg, [self.f], log=lambda *x: None)
+        con.execute("INSERT INTO decisions(decision_id,session_id,decision,msg_seq,decided_at,status,scope) VALUES ('D-1',?,'저장소는 SQLite',1,'2026-03-13T09:00:04Z','active','todoapp')", (SID,))
+        con.execute("INSERT INTO decisions(decision_id,session_id,decision,msg_seq,decided_at,status,scope) VALUES ('D-2',?,'저장소는 PostgreSQL',2,'2026-03-13T09:10:01Z','active','todoapp')", (SID,))
+        con.execute('UPDATE sessions SET extracted_upto=3'); con.commit()
+        back = [_L('2026-03-13T09:20:00Z', 'event_msg', {'type': 'thread_rolled_back', 'num_turns': 1})]
+        later = _turn('2026-03-13T09:30', '인덱스만 추가해', '인덱스를 추가했습니다.', 'ok', 0)
+        self.write(HEAD + a + b + back + later); DS.ingest(con, cfg, [self.f], log=lambda *x: None)
+        self.assertEqual(dict(con.execute('SELECT decision_id, status FROM decisions')), {'D-1': 'active', 'D-2': 'abandoned'})
+        out = EP.build(self.f, with_session=True); e1 = out['episodes'][0]
+        self.assertEqual(e1['time']['end'], '2026-03-13T09:00:04Z')                       # not stretched to the rolled-back turn
+        econ = ES.connect(os.path.join(self.tmp, 'e.db')); ES.put(econ, out['session'], out['episodes']); econ.commit()
+        got = ES.episode(econ, e1['episode_id'], dcon=con)['messages']['L1']['decisions']
+        self.assertEqual([d['id'] for d in got], ['D-1'])
+        con.execute("UPDATE decisions SET decided_at='2026-03-13T09:00:03Z' WHERE decision_id='D-2'")   # inside the range: still left out
+        self.assertEqual([d['id'] for d in ES.episode(econ, e1['episode_id'], dcon=con)['messages']['L1']['decisions']], ['D-1'])
+
+    def test_p2_plan_counts_from_the_rewind(self):
+        """a rolled-back turn replaced by one with the same number of messages: --plan counts the replaced part"""
+        from agentmem.decisions import store as DS
+        cfg = self.cfg(); con = DS.connect(cfg.p('decisions.db'))
+        a = _turn('2026-03-13T09:00', '저장소는 SQLite로 하자', 'SQLite로 구성했습니다.', 'ok', 0)
+        b = _turn('2026-03-13T09:10', '아니, PostgreSQL로 바꾸자', 'PostgreSQL로 바꿨습니다.', 'ok', 0)
+        self.write(HEAD + a + b); DS.ingest(con, cfg, [self.f], log=lambda *x: None); con.close()
+        c = _turn('2026-03-13T09:30', '인덱스만 추가해', '인덱스를 추가했습니다.', 'ok', 0)
+        self.write(HEAD + a + b + [_L('2026-03-13T09:20:00Z', 'event_msg', {'type': 'thread_rolled_back', 'num_turns': 1})] + c)
+        self.assertGreater(P.plan(cfg)['new_text_chars'], 0)
+
+    def test_p2_masking_matches_the_decision_store(self):
+        self.write(HEAD + _turn('2026-03-13T09:00', 'DB 접속은 password=hunter2-fake 로 해', 'password: hunter2-fake 로 설정했습니다.', 'token=abc123fake', 0))
+        e = self.episodes()[0]; blob = json.dumps(e, ensure_ascii=False)
+        self.assertNotIn('hunter2-fake', blob); self.assertNotIn('abc123fake', blob)
+        self.assertIn('password=[MASKED]', e['messages']['L1']['request'])
+        self.assertFalse(any('hunter2-fake' in x for _, _, x in T.read(self.f)['messages']))
