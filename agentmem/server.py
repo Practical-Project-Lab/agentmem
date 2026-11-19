@@ -60,6 +60,7 @@ _log_lock = threading.Lock()
 def log_query(rec):
     if not CFG['log']: return
     rec = {'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), **rec}
+    os.makedirs(os.path.dirname(CFG['log']) or '.', exist_ok=True)
     with _log_lock, open(CFG['log'], 'a') as f: f.write(json.dumps(rec, ensure_ascii=False) + '\n')
 DETAIL = {'L1', 'L2', 'L3'}
 
