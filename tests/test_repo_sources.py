@@ -71,6 +71,14 @@ class Repo(unittest.TestCase):
             self.assertEqual(DOCS.docs_of(self.con, 'D-001'), [{'path': 'docs/SPEC.md', 'heading': 'todoapp > 저장소', 'relation': 'contradicts',
                                                                  'note': 'SPEC은 SQLite만 쓴다고 한다.'}])
             self.assertEqual(DOCS.run(self.con, self.pc, log=lambda *a: None)['candidates'], 0); self.assertEqual(len(calls), 1)  # judged once
+            DOCS.llm = lambda p, s_, **k: ({'note': 'no items'}, 0.0)                                     # a reply without items
+            self.con.execute('DELETE FROM decision_docs'); self.con.commit()
+            st = DOCS.run(self.con, self.pc, log=lambda *a: None)
+            self.assertEqual((st['failed'], st['judged']), (1, 0))                                        # not stored as unrelated
+            self.assertEqual(self.con.execute('SELECT count(*) FROM decision_docs_none').fetchone()[0], 0)
+            DOCS.llm = lambda p, s_, **k: ({'items': []}, 0.0)                                            # silent on the section
+            self.assertEqual(DOCS.run(self.con, self.pc, log=lambda *a: None)['unanswered'], 1)
+            DOCS.llm = fake; DOCS.run(self.con, self.pc, log=lambda *a: None)
             commit(self.repo, {'docs/SPEC.md': '# todoapp\n\n## 저장소\n저장소는 Postgres 서버를 쓴다. 테스트는 pytest-postgresql.\n'}, 'docs', '2026-03-21T10:00:00Z')
             DOCS.llm = lambda p, s, **k: ({'items': [{'decision': 'D-001', 'section': s_, 'relation': 'agrees', 'note': '같다'} for s_ in sec(p)]}, 0.0)
             st = DOCS.run(self.con, self.pc, log=lambda *a: None)

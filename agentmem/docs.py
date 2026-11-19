@@ -125,8 +125,10 @@ def judge(batch):
     for did, text, secs in batch:
         blocks.append(f'## 결정 {did}\n{text}\n' + '\n'.join(f'### 절 {sid} ({h or "(머리말)"})\n{body[:1500]}' for sid, h, body, _ in secs))
     out, _ = llm(PROMPT.format(items='\n\n'.join(blocks)), 'docs_judge')
+    if not isinstance(out, dict) or not isinstance(out.get('items'), list):   # never read a reply without items as "unrelated"
+        raise ValueError(f'docs_judge: reply without items: {str(out)[:200]}')
     res = {}
-    for it in (out or {}).get('items', []):
+    for it in out['items']:
         if isinstance(it, dict) and it.get('relation') in ('agrees', 'contradicts', 'unrelated'):
             res[(it.get('decision'), it.get('section'))] = (it['relation'], (it.get('note') or '')[:400])
     return res
@@ -145,7 +147,7 @@ def run(con, cfg, workers=4, log=print):
                                     AND decision_id NOT IN (SELECT decision_id FROM dup_of)"""):
         secs = [s for s in candidates(con, d + ' ' + r) if judged.get((did, s[0])) != s[3]]
         if secs: todo.append((did, d, secs))
-    st.update(candidates=len(todo), judged=0, agrees=0, contradicts=0, failed=0)
+    st.update(candidates=len(todo), judged=0, agrees=0, contradicts=0, failed=0, unanswered=0)
     stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     def safe(b):
         try: return b, judge(b)
@@ -157,7 +159,8 @@ def run(con, cfg, workers=4, log=print):
             if res is None: st['failed'] += len(b); continue
             for did, _, secs in b:
                 for sid, _, _, hh in secs:
-                    rel, note = res.get((did, sid), ('unrelated', ''))
+                    if (did, sid) not in res: st['unanswered'] += 1; continue      # not judged: asked again next run
+                    rel, note = res[(did, sid)]
                     if rel == 'unrelated':
                         con.execute('INSERT OR REPLACE INTO decision_docs_none VALUES (?,?,?)', (did, sid, hh))
                         con.execute('DELETE FROM decision_docs WHERE decision_id=? AND section_id=?', (did, sid))
