@@ -42,7 +42,7 @@ def judge(pairs, text, batch=12):
     out = {}
     for i in range(0, len(pairs), batch):
         part = pairs[i:i + batch]
-        res, _ = llm(JUDGE.format(pairs='\n'.join(f'{j}. A={a}: "{text[a]}"\n   B={b}: "{text[b]}"' for j, (a, b, *_) in enumerate(part, 1))), 'dedup_judge', keys=('items',))
+        res, _ = llm(JUDGE.format(pairs='\n'.join(f'{j}. A={a}: "{text[a]}"\n   B={b}: "{text[b]}"' for j, (a, b, *_) in enumerate(part, 1))), 'dedup_judge', keys={'items': [dict]})
         lab = {it.get('pair'): ('same' if it.get('a_implies_b') is True and it.get('b_implies_a') is True
                                 else 'one_way' if (it.get('a_implies_b') is True or it.get('b_implies_a') is True) else 'different')
                for it in res.get('items', []) if isinstance(it, dict)}

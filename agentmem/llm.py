@@ -119,10 +119,12 @@ class _Fatal(Exception): pass          # not worth retrying (refusal, bad reques
 _INFLIGHT = [0.0]                      # estimated cost of API calls sent but not yet in the ledger
 
 def estimate(prompt, model):
-    """upper-side guess of one call's cost, reserved against api_cap while the call runs (~3 chars per token, a
-    4,000-token reply)"""
+    """upper bound of one call's cost, reserved against api_cap while the call runs: ~2 chars per token (Korean runs
+    denser than English) and a reply as long as max_tokens allows, at the long-prompt price when it could apply"""
     pi, po = PRICE.get(model, PRICE['claude-sonnet-5-5'])
-    return (len(prompt) / 3 * pi + 4000 * po) / 1e6
+    tin = len(prompt) / 2
+    if model in PRICE_LONG and tin > PRICE_LONG[model][0]: _, pi, po = PRICE_LONG[model]
+    return (tin * pi + int(CFG['max_tokens']) * po) / 1e6
 
 def _api(prompt, model, timeout):
     est = estimate(prompt, model)
@@ -168,10 +170,31 @@ def _set_aside(label, why):
         if label not in _KEYS['dead']:
             _KEYS['dead'].add(label); print(f'[llm] API key {label} set aside: {why}; trying the next key', flush=True)
 
+NULL = type(None)
+
+def shape_error(obj, shape):
+    """None when obj matches shape, else what is wrong. shape: {key: spec}; spec is a type / tuple of types, or [item]
+    for a list whose items match item (dict, or {key: spec} for objects with those keys). [] / {} are valid values."""
+    if not isinstance(obj, dict): return f'top level is {type(obj).__name__}, not an object'
+    for k, spec in shape.items():
+        if k not in obj: return f'no "{k}"'
+        v = obj[k]
+        if isinstance(spec, list):
+            if not isinstance(v, list): return f'"{k}" is {type(v).__name__}, not a list'
+            item = spec[0] if spec else None
+            for i, x in enumerate(v):
+                if item is dict and not isinstance(x, dict): return f'"{k}"[{i}] is not an object'
+                if isinstance(item, dict):
+                    err = shape_error(x, item)
+                    if err: return f'"{k}"[{i}]: {err}'
+        elif not isinstance(v, spec): return f'"{k}" is {type(v).__name__}'
+    return None
+
 def llm(prompt, step, timeout=600, retries=4, model=None, text=False, keys=()):
     """-> (parsed JSON object, cost); text=True -> (reply text, cost) for free-form output (handoff documents). Raises LLMError after retries (a failed call never looks like an empty result,
     so watermarks never move past unprocessed messages) and BudgetExceeded once the process budget is used up.
-    A reply with no JSON object, or without one of `keys` at the top level, is a failed attempt (retried), never {}."""
+    keys: names that must be at the top level, or a shape for shape_error() (types too). A reply with no JSON object or
+    of the wrong shape is a failed attempt (retried, then LLMError), never {}: callers move watermarks only on success."""
     model = CFG['force_model'] or model or CFG['model']; last = ''; attempt = -1
     while attempt + 1 < retries:
         attempt += 1
@@ -194,8 +217,8 @@ def llm(prompt, step, timeout=600, retries=4, model=None, text=False, keys=()):
         if not m: last = 'no JSON object in reply: ' + txt[:200]; continue
         try: obj = json.loads(m.group(0))
         except json.JSONDecodeError: last = 'unparseable JSON: ' + txt[:200]; continue
-        missing = [k for k in keys if not isinstance(obj, dict) or k not in obj]
-        if missing: last = f'reply without {missing}: ' + txt[:200]; continue
+        err = shape_error(obj, keys if isinstance(keys, dict) else {k: object for k in keys})
+        if err: last = f'reply of the wrong shape ({err}): ' + txt[:200]; continue
         return obj, cost
     raise LLMError(f'{step}: {last}')
 

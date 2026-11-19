@@ -58,10 +58,13 @@ def _chunks(rows, dense_mod=None, idx=None):
 
 def _compared(con, step):
     """decisions already compared by a finished compete (a failed run marks nothing, so its decisions come back).
-    Created on first use: decisions of earlier runs count as compared, as the run number used to decide."""
+    Created on first use from the run log: before this table a run compared only the decisions it created, so a
+    decision counts as compared when the compete stage of its own run finished (runs.stages has 'compete')."""
     if not con.execute("SELECT 1 FROM sqlite_master WHERE name='compete_done'").fetchone():
         con.execute('CREATE TABLE compete_done (decision_id TEXT PRIMARY KEY)')
-        con.execute('INSERT OR IGNORE INTO compete_done SELECT decision_id FROM decisions WHERE step < ?', (step,))
+        done_steps = [s for s, js in con.execute('SELECT step, stages FROM runs WHERE step < ?', (step,)) if 'compete' in (json.loads(js or '{}') or {})]
+        if done_steps:
+            con.execute(f"INSERT OR IGNORE INTO compete_done SELECT decision_id FROM decisions WHERE step IN ({','.join('?' * len(done_steps))})", done_steps)
     return {d for (d,) in con.execute('SELECT decision_id FROM compete_done')}
 
 def competing(con, step, dense_mod=None, idx=None, workers=4):
@@ -75,7 +78,7 @@ def competing(con, step, dense_mod=None, idx=None, workers=4):
         fresh = {r[0] for r in rows} - done                   # not compared yet (this run, or a run that stopped)
         compared |= {r[0] for r in rows}
         calls += [c for c in _chunks(rows, dense_mod, idx) if len(c) >= 2 and fresh & {r[0] for r in c}]
-    def one(rows): return llm(COMPETE.format(items='\n'.join(f'{d} [{s}] ({(at or "")[:10]}) {t}' for d, s, at, t in rows)), f'compete_s{step}', keys=('groups',))[0]
+    def one(rows): return llm(COMPETE.format(items='\n'.join(f'{d} [{s}] ({(at or "")[:10]}) {t}' for d, s, at, t in rows)), f'compete_s{step}', keys={'groups': [{'ids': list}]})[0]
     groups = []
     with ThreadPoolExecutor(workers) as ex:
         for res in ex.map(one, calls): groups += [g for g in res.get('groups', []) if isinstance(g, dict)]
@@ -106,7 +109,7 @@ def confirm(con, step, batch=40):
     for i in range(0, len(rows), batch):
         part = rows[i:i + batch]
         res, _ = llm(CONFIRM.format(pairs='\n\n'.join(f'새 결정 {a}: {ad} (근거: "{aq}")\n이전 결정 {b}: {bd} (근거: "{bq}")'
-                                                      for a, b, ad, aq, bd, bq, _, _ in part)), f'confirm_s{step}', keys=('pairs',))
+                                                      for a, b, ad, aq, bd, bq, _, _ in part)), f'confirm_s{step}', keys={'pairs': [dict]})
         verdict.update({(p.get('new'), p.get('old')): p.get('supersedes') for p in res.get('pairs', []) if isinstance(p, dict)})
     for a, b, _, _, _, _, at, bt in rows:
         if not at or not bt or parse(at) <= parse(bt): st['rejected_time_order'] += 1; status = 'rejected_time'

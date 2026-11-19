@@ -18,16 +18,17 @@ class Base(unittest.TestCase):
 class Replies(Base):
     def test_no_json_or_missing_key_is_an_error(self):
         L.CFG['backend'] = 'cli'
-        for reply in ('결정이 없습니다.', '{"other": []}'):
+        for reply in ('결정이 없습니다.', '{"other": []}', '{"decisions": null}', '{"decisions": "없음"}', '{"decisions": [1]}',
+                      '{"decisions": [{"quote": "q"}]}'):
             L._cli = lambda p, m, t, r=reply: (r, 0.0, 1, None)
-            with self.assertRaises(L.LLMError): L.llm('x', 'extract_s1', retries=2, keys=('decisions',))
+            with self.assertRaises(L.LLMError, msg=reply): L.llm('x', 'extract_s1', retries=2, keys={'decisions': [{'decision': str, 'quote': str}]})
         L._cli = lambda p, m, t: ('{"decisions": []}', 0.0, 1, None)
-        self.assertEqual(L.llm('x', 'extract_s1', keys=('decisions',))[0], {'decisions': []})
+        self.assertEqual(L.llm('x', 'extract_s1', keys={'decisions': [{'decision': str, 'quote': str}]})[0], {'decisions': []})   # empty is fine
 
     def test_extract_watermark_stays(self):
         DS.ingest(self.con, self.cfg, T.find(self.cfg), log=lambda *a: None)
         before = dict(self.con.execute('SELECT session_id, extracted_upto FROM sessions'))
-        L.CFG['backend'] = 'cli'; L._cli = lambda p, m, t: ('잘 모르겠어요', 0.0, 1, None)
+        L.CFG['backend'] = 'cli'; L._cli = lambda p, m, t: ('{"decisions": null}', 0.0, 1, None)
         EX.llm = L.llm
         with self.assertRaises(L.LLMError): EX.extract(self.con, 1, log=lambda *a: None)
         self.con.rollback()
@@ -50,6 +51,16 @@ class Compete(Base):
         self.assertEqual((st['calls'], st['conflict_issues']), (1, 1))
         self.assertEqual(SU.competing(self.con, 4)['calls'], 0)                     # now they are done
 
+    def test_upgrade_keeps_a_stopped_compete(self):          # a store from before compete_done, whose run 2 stopped in compete
+        self.add('D-001', '저장소는 SQLite', 1); self.add('D-002', '저장소는 Postgres', 2)
+        self.con.execute("INSERT INTO runs VALUES (1, 'a', 'b', ?)", (json.dumps({'extract': {}, 'compete': {}}),))
+        self.con.execute("INSERT INTO runs VALUES (2, 'a', NULL, ?)", (json.dumps({'extract': {}}),)); self.con.commit()
+        calls = []
+        SU.llm = lambda p, s, **k: (calls.append(p), ({'groups': []}, 0.0))[1]
+        SU.competing(self.con, 3)
+        self.assertEqual(len(calls), 1); self.assertIn('D-002', calls[0])                # run 2's decision is compared
+        self.assertEqual({d for (d,) in self.con.execute('SELECT decision_id FROM compete_done')}, {'D-001', 'D-002'})
+
     def test_replaced_decision_leaves_conflicts(self):
         for i, t in enumerate(('A', 'B', 'C'), 1): self.add(f'D-00{i}', t, 1)
         self.con.execute("INSERT INTO issues(kind,target,detail,created_at,state) VALUES ('competing_actives','D-001,D-002,D-003','{\"topic\":\"t\"}','x','open')")
@@ -62,6 +73,9 @@ class ApiCap(unittest.TestCase):
         try:
             L.configure(backend='api', data_dir=tmp, api_cap=1.0, budget=100.0)
             est = L.estimate('x' * 3000, L.CFG['model']); L.CFG['api_cap'] = est * 1.5    # room for one call, not two
+            from types import SimpleNamespace as NS                                          # the reservation covers the worst reply
+            worst = L.cost_of(L.CFG['model'], NS(input_tokens=1500, output_tokens=int(L.CFG['max_tokens'])))
+            self.assertGreaterEqual(est, worst)
             def slow(prompt, model, timeout):
                 time.sleep(0.3)
                 with open(L._ledger(), 'a') as f: f.write(json.dumps({'t': 'x', 'model': model, 'cost': est, 'key': 't'}) + '\n')

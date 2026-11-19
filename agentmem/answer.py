@@ -209,7 +209,7 @@ def answer(con, q, cands, verify=None, order='rank', partial='demote', verify_mo
     for i, c in enumerate(cands):
         fam = {c['id'], *history(con, c['id']), *dups(con, c['id'])}; shown |= fam
         for x in fam: crank.setdefault(x, i)
-    out, _ = llm(GROUNDED_V7.format(q=q, cands=render_v4(con, cands, reasons=True)), 'query_answer', keys=('answers',))
+    out, _ = llm(GROUNDED_V7.format(q=q, cands=render_v4(con, cands, reasons=True)), 'query_answer', keys={'answers': [dict]})
     picks = [x for x in (out.get('answers') or []) if isinstance(x, dict)][:3]
     found = {}
     for x in picks:
