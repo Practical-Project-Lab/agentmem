@@ -1,6 +1,6 @@
 # agentmem
 
-코딩 에이전트 대화 기록(Claude Code, Codex, omp, pi)에서 **결정**을 뽑아 쌓고, 나중에 다른 에이전트가 "X를 어떻게 하기로 했고 왜 그랬나"를 물으면 근거와 함께 답하는 도구예요.
+코딩 에이전트 대화 기록(Claude Code, Codex, omp, pi, Entire 체크포인트)에서 **결정**을 뽑아 쌓고, 나중에 다른 에이전트가 "X를 어떻게 하기로 했고 왜 그랬나"를 물으면 근거와 함께 답하는 도구예요.
 
 - 결정마다 원문 인용(verbatim quote)이 붙고, 인용이 대화에 실제로 없으면 버려요.
 - 결정이 나중에 바뀌면 대체 관계(`superseded_by`)로 이어서, 답할 때 "이전 결정 → 현재 결정" 이력을 함께 줘요.
@@ -12,7 +12,7 @@
 ## 라이프사이클
 
 ```
-transcripts (Claude Code / Codex / omp / pi JSONL)
+transcripts (Claude Code / Codex / omp / pi / Entire 압축 JSONL)
    │  agentmem update  (새로 생기거나 바뀐 transcript만, 몇 번을 다시 돌려도 안전)
    ├─ 1 ingest    세션·메시지 저장, 프로젝트(scope) 지정 ─────────────── 규칙 기반 (LLM 없음)
    ├─ 2 episodes  요청 단위 에피소드 + L1 요약·카테고리 ──────────────── LLM
@@ -52,7 +52,7 @@ LLM은 기본으로 **Claude Code CLI(`claude -p`)** 를 써요. 구독으로 �
 ```bash
 agentmem init                     # agentmem.toml 생성
 # agentmem.toml을 열어 [[sources]]와 [[projects]]를 채워요 (아래 예시)
-agentmem update --plan            # LLM 없이 규모만 확인
+agentmem update --plan            # LLM 없이 규모만 확인 (중간에 멈춘 추출이 남긴 구간도 세요)
 agentmem update                   # 한 바퀴 실행 (확인 후 진행, --yes로 생략)
 agentmem status
 agentmem ask "저장소 DB는 무엇으로 하기로 했고 왜 바꿨어?" --scope todoapp
@@ -83,6 +83,10 @@ path = "~/.omp/agent/sessions"
 
 [[sources]]                                   # pi: /tree·/fork로 버린 가지는 읽지 않아요
 path = "~/.pi/agent/sessions"
+
+[[sources]]                                   # Entire CLI 체크포인트의 압축 transcript (<세션 id>.jsonl)
+path = "~/entire-sessions"                    # 에이전트(Claude Code·Codex·OpenCode·Gemini·Cursor…)와 상관없이 한 형식
+project = "todoapp"                           # 작업 폴더가 기록되지 않으므로 프로젝트를 여기서 정해요
 
 [[projects]]                                  # 결정 scope. 세션의 작업 폴더로 정해요
 name = "todoapp"
@@ -179,12 +183,12 @@ REST `POST /v1/document_pack`, MCP `memory_doc_pack`, `/v1/answer`의 `want.temp
     routes.json            세션(transcript) → 프로젝트. 한 번 정하면 바뀌지 않아요
     llm_calls.jsonl  api_ledger.jsonl  query_log.jsonl      (모든 프로젝트 공용)
     todoapp/               decisions.db  episodes.db  dense.pt
-    team__notes/           (프로젝트 이름의 / 는 __ 로)
+    team__notes/           (프로젝트 이름의 / 는 __ 로. 이렇게 되돌릴 수 없거나 소문자 ASCII가 아닌 이름(owner__repo, "a b", Demo)은 뒤에 ~해시를 붙여요. 대소문자를 구분하지 않는 macOS에서도 폴더가 겹치지 않아요)
   ```
 - 프로젝트마다 저장소가 따로라서, 결정의 대체·중복·경합 판정은 같은 프로젝트 안에서만 해요. 프로젝트 하나를 지우거나 다른 사람에게 넘길 때는 그 폴더만 다루면 돼요.
 - 예전처럼 `data/`에 저장소 하나가 있으면 `agentmem split`이 프로젝트별 폴더로 나눠요(LLM 없음, 원본은 `data/_single_backup/`에 남겨요). 프로젝트 사이의 관계·경합은 이때 빠져요.
-- 서버(`agentmem serve`, `agentmem mcp`)는 모든 프로젝트를 한 번에 열어요. 프로젝트가 여러 개면 요청에 `scope`(프로젝트 이름)를 줘야 해요. 에피소드·세션을 ID로 열 때는 필요 없어요.
-- 메시지는 저장 전에 API 키·토큰·비밀번호·개인 키 패턴을 가려요(`transcripts.SECRET`). 완벽하지 않으니 데이터 폴더는 원본 transcript와 같은 수준으로 다뤄 주세요.
+- 서버(`agentmem serve`, `agentmem mcp`)는 모든 프로젝트를 한 번에 열어요. 서버가 떠 있는 동안 `agentmem update`가 새 프로젝트를 만들거나 저장소를 바꾸면 다음 요청에서 알아채요(최대 2초 간격으로 확인, dense 인덱스도 다시 맞춰요). 재시작할 필요가 없어요. 예전 버전에서 두 프로젝트 이름이 같은 폴더에 섞여 들어간 저장소는 서버가 열지 않아요. 다음 `agentmem update`가 원본을 `data/_mixed/`에 두고 프로젝트별로 나눠요. 프로젝트가 여러 개면 요청에 `scope`(프로젝트 이름)를 줘야 해요. 에피소드·세션을 ID로 열 때는 필요 없어요.
+- 메시지·에피소드·도구 입력은 저장 전에 API 키·토큰·비밀번호·개인 키 패턴, `--password 값` 같은 명령줄 플래그, Bearer 토큰, URL 속 비밀번호를 가리고, 이름이 password·token·secret·api_key 같은 필드는 값을 통째로 가려요(`agentmem/mask.py`). 규칙이 바뀌면(`MASK_VERSION`) 저장소를 열 때 이미 저장된 행도 다시 가려요. 원본 transcript가 있으면 원본에서 다시 가려서, 예전 규칙이 남긴 비밀값 조각까지 지우고 LLM 요약과 결정은 그대로 둬요. 완벽하지 않으니 데이터 폴더는 원본 transcript와 같은 수준으로 다뤄 주세요.
 - 서버는 기본으로 `127.0.0.1`에만 열려요. 에피소드에는 도구 입력·출력 원문이 들어 있어요.
 - LLM으로 보내는 건 transcript 내용이에요. 외부로 보내면 안 되는 대화가 있는 폴더는 `[[sources]]`에서 빼거나 `exclude`로 거르세요.
 

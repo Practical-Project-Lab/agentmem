@@ -54,6 +54,22 @@ def rrf(lists, k=60, top=30):
         for r, d in enumerate(l, 1): s[d] = s.get(d, 0) + 1 / (k + r)
     return [d for d, _ in sorted(s.items(), key=lambda x: -x[1])][:top]
 
+class cache_lock:
+    """exclusive lock between processes on <cache>.lock (flock; a no-op where fcntl is missing): the read-modify-write
+    of a cache file shared by the episodes and decisions indexes must not interleave"""
+    def __init__(self, path): self.path = path + '.lock'; self.f = None
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True); self.f = open(self.path, 'a')
+        try:
+            import fcntl; fcntl.flock(self.f, fcntl.LOCK_EX)
+        except ImportError: pass
+        return self
+    def __exit__(self, *a):
+        try:
+            import fcntl; fcntl.flock(self.f, fcntl.LOCK_UN)
+        except ImportError: pass
+        self.f.close()
+
 def _h(t): return hashlib.sha1(t.encode()).hexdigest()[:16]
 
 class Index:
@@ -80,9 +96,13 @@ class Index:
             emb = torch.stack([new[k] if k in new else old[ids[k]][1] for k in range(len(ids))]) if ids else torch.zeros(0, 1024)
             self.ids, self.text, self.emb = ids, dict(rows), emb
             if todo or len(old) != len(ids):
-                allc = torch.load(self.cache) if os.path.exists(self.cache) else {}
-                allc[self.name] = {'ids': ids, 'hash': hashes, 'emb': emb.half()}
-                tmp = self.cache + '.tmp'; torch.save(allc, tmp); os.replace(tmp, self.cache)
+                with cache_lock(self.cache):          # the server and `agentmem update` may both save the same cache
+                    allc = torch.load(self.cache) if os.path.exists(self.cache) else {}
+                    allc[self.name] = {'ids': ids, 'hash': hashes, 'emb': emb.half()}
+                    tmp = f'{self.cache}.{os.getpid()}.{threading.get_ident()}.tmp'
+                    try: torch.save(allc, tmp); os.replace(tmp, self.cache)
+                    finally:
+                        if os.path.exists(tmp): os.remove(tmp)
         return self
 
     def top(self, q, k=30, among=None):
