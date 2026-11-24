@@ -96,6 +96,13 @@ def _drop_episode(con, eid):
 def put(con, session, eps):
     """replace one session and its episodes."""
     now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    old = {r[0]: r[1:] for r in con.execute('SELECT episode_id, request, final_reply, summary, category FROM episodes WHERE session_id=? AND summary IS NOT NULL',
+                                            (session['session_id'],))}
+    for e in eps:                       # a summary made on use survives re-ingest while its episode is unchanged
+        o = old.get(e['episode_id']); L1 = e['messages']['L1']
+        if o and not L1.get('summary') and (o[0], o[1]) == (L1['request'], L1['final_reply']):
+            L1['summary'] = o[2]
+            if o[3] and not e.get('category'): e['category'] = {'code': o[3], 'label': EP.CATEGORIES.get(o[3]), 'source': 'llm'}
     for (eid,) in con.execute('SELECT episode_id FROM episodes WHERE session_id=?', (session['session_id'],)).fetchall(): _drop_episode(con, eid)
     con.execute('INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?)',
                 (session['session_id'], session['agent'], session.get('repo_id'), session.get('transcript_path'), session['time']['start'],
@@ -168,7 +175,7 @@ def ingest(con, files, scope_of=None, summaries=False, workers=6, log=print):
     def work(fh):
         f, h = fh
         out = EP.build(f, scope_of(f) if scope_of else None, with_session=True)
-        if summaries and out['episodes']: EP.add_l1(out['episodes'])
+        if summaries is True and out['episodes']: EP.add_l1(out['episodes'])
         return f, h, out
     n = 0
     with ThreadPoolExecutor(workers) as ex:
@@ -178,6 +185,30 @@ def ingest(con, files, scope_of=None, summaries=False, workers=6, log=print):
             con.commit()
             if k % 20 == 0: log(f'  episodes: {k}/{len(todo)} transcripts, {n} episodes')
     return {'transcripts_changed': len(todo), 'transcripts_unchanged': len(files) - len(todo), 'episodes_written': n}
+
+def unsummarized(con, eids):
+    if not eids: return []
+    q = ','.join('?' * len(eids))
+    return [r[0] for r in con.execute(f'SELECT episode_id FROM episodes WHERE summary IS NULL AND episode_id IN ({q})', list(eids))]
+
+def summarize(con, eids):
+    """[episodes] summaries = "lazy": L1 summary + category for these episodes, made when they are first used and written
+    back (episodes row, body, FTS). An episode changed by an update meanwhile (other request / reply) is left alone.
+    -> number summarized"""
+    rows = con.execute(f'SELECT body FROM episodes WHERE summary IS NULL AND episode_id IN ({",".join("?" * len(eids))})', list(eids)).fetchall() if eids else []
+    eps = [json.loads(b) for (b,) in rows]
+    if not eps: return 0
+    EP.add_l1(eps)
+    n = 0
+    for e in eps:
+        L1 = e['messages']['L1']; summ = L1.get('summary'); cat = (e.get('category') or {}).get('code')
+        if not summ: continue
+        cur = con.execute('UPDATE episodes SET summary=?, category=?, body=? WHERE episode_id=? AND summary IS NULL AND request=? AND final_reply=?',
+                          (summ, cat, json.dumps(e, ensure_ascii=False), e['episode_id'], L1['request'], L1['final_reply']))
+        if cur.rowcount:
+            con.execute('UPDATE episodes_fts SET summary=? WHERE episode_id=?', (summ, e['episode_id'])); n += 1
+    con.commit()
+    return n
 
 def stats(con):
     return {'sessions': con.execute('SELECT count(*) FROM sessions').fetchone()[0],

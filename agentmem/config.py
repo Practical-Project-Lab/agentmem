@@ -28,7 +28,7 @@ DEFAULT = {
     'scope': {'fallback': 'cwd'},
     'llm': {'backend': 'cli', 'model': 'claude-haiku-5-5', 'judge_model': 'claude-sonnet-5-5', 'budget_usd': 10.0, 'api_cap_usd': 30.0,
             'api_keys_file': None, 'force_model': None, 'effort': None, 'max_retries': 4, 'timeout_s': 600},
-    'episodes': {'summaries': True},
+    'episodes': {'summaries': 'lazy'},
     'dense': {'enabled': 'auto', 'models_dir': 'models'},
     'server': {'host': '127.0.0.1', 'port': 8765, 'log': True},
 }
@@ -165,6 +165,7 @@ def load(path='agentmem.toml'):
         if pr['name'] in names: raise ValueError(f'duplicate project {pr["name"]}')
         names.add(pr['name']); pr.setdefault('description', ''); pr.setdefault('match', [])
         pr['match'] = [os.path.expanduser(m) for m in ([pr['match']] if isinstance(pr['match'], str) else pr['match'])]
+    if c['episodes']['summaries'] not in (True, False, 'lazy'): raise ValueError('episodes.summaries must be true | false | "lazy"')
     if c['data']['layout'] not in ('per_project', 'single'): raise ValueError('data.layout must be per_project | single')
     if c['scope']['fallback'] not in ('cwd', 'llm', 'unknown'): raise ValueError('scope.fallback must be cwd | llm | unknown')
     if c['scope']['fallback'] == 'llm' and not c['projects']: raise ValueError('scope.fallback = "llm" needs [[projects]] with descriptions')

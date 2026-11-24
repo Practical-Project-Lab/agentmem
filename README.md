@@ -15,7 +15,7 @@
 transcripts (Claude Code / Codex / omp / pi / Entire 압축 JSONL)
    │  agentmem update  (새로 생기거나 바뀐 transcript만, 몇 번을 다시 돌려도 안전)
    ├─ 1 ingest    세션·메시지 저장, 프로젝트(scope) 지정 ─────────────── 규칙 기반 (LLM 없음)
-   ├─ 2 episodes  요청 단위 에피소드 + L1 요약·카테고리 ──────────────── LLM
+   ├─ 2 episodes  요청 단위 에피소드 (L1 요약·카테고리는 처음 쓸 때 만들어요) ─ LLM
    ├─ 3 extract   새 메시지에서 결정 추출, 인용 확인, 전역 시간순 ──────── LLM
    ├─ 4 compete   같은 질문에 다른 답을 주는 결정 묶기 → 대체 후보/충돌 ── LLM
    ├─ 5 confirm   대체 후보를 한 쌍씩 판정 (+ 시간 순서) ──────────────── LLM

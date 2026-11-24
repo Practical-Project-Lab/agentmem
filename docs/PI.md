@@ -60,4 +60,4 @@ agentmem watch --interval 300             # 세션 파일이 바뀌면 갱신 (�
 
 ## 비용
 
-갱신마다 새 대화의 결정 추출·판정에 LLM을 써요(`[llm] backend`, 실행당 `budget_usd`). 지시가 끝날 때마다가 아니라 조용해진 뒤 한 번 돌게 한 이유예요. LLM 없이 기록만 쌓으려면 cron에 `agentmem update --only ingest,episodes,files --yes`를 쓰고, `[episodes] summaries = false`로 두세요.
+갱신마다 새 대화의 결정 추출·판정에 LLM을 써요(`[llm] backend`, 실행당 `budget_usd`). 지시가 끝날 때마다가 아니라 조용해진 뒤 한 번 돌게 한 이유예요. LLM 없이 기록만 쌓으려면 cron에 `agentmem update --only ingest,episodes,files --yes`를 쓰고, `[episodes] summaries = false`로 두세요(기본값 `"lazy"`는 update 때 요약을 만들지 않고, 에피소드를 처음 볼 때 만들어요).

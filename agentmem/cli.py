@@ -62,7 +62,8 @@ api_cap_usd = 30.0                 # api backend: total across all runs (ledger 
 # timeout_s = 600
 
 [episodes]
-summaries = true                   # L1 summary + category per episode (LLM, batched)
+summaries = "lazy"                 # L1 summary + category per episode (LLM). "lazy": made when an episode is first used
+                                   # (detail, document pack: waits; search: after the reply) and kept. true: all at update
 
 [dense]
 enabled = "auto"                   # true | false | "auto" (on when torch + sentence-transformers are installed)

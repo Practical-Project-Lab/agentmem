@@ -193,6 +193,36 @@ def int_of(v, name, lo, hi=None, default=None):
     return v
 
 # ---------------------------------------------------------------- handlers
+# ---------------------------------------------------------------- [episodes] summaries = "lazy"
+_summ = {'busy': set(), 'lock': threading.Lock()}
+
+def lazy_summaries():
+    cfg = CFG['cfg']
+    return bool(CFG['llm']) and cfg is not None and cfg['episodes']['summaries'] == 'lazy'
+
+def fill_summaries(con, eids, wait):
+    """make the L1 summaries these episodes lack. wait=False: in a background thread (search answers first; the next
+    search shows them). -> warnings. An episode another request is summarizing is skipped (wait=False) or left."""
+    if not lazy_summaries(): return []
+    todo = S.unsummarized(con, eids)
+    with _summ['lock']:
+        todo = [i for i in todo if (CFG['db'], i) not in _summ['busy']]; _summ['busy'].update((CFG['db'], i) for i in todo)
+    if not todo: return []
+    db = CFG['db']
+    def run():
+        from .llm import BudgetExceeded
+        c = sqlite3.connect(db, timeout=30)
+        try: return S.summarize(c, todo), None
+        except BudgetExceeded as e: return 0, {'code': 'BUDGET_EXCEEDED', 'message': f'episode summaries not made: {e}'}
+        except Exception as e: return 0, {'code': 'SUMMARY_FAILED', 'message': f'episode summaries not made: {e}'}
+        finally:
+            c.close()
+            with _summ['lock']: _summ['busy'].difference_update((db, i) for i in todo)
+    if wait:
+        _, w = run(); return [w] if w else []
+    threading.Thread(target=run, daemon=True).start()
+    return [{'code': 'SUMMARY_PENDING', 'message': f'{len(todo)} episode summaries are being made; they show up on the next request'}]
+
 def classify(text):
     if not CFG['llm']: raise ApiError(503, 'CLASSIFIER_FAILED', 'classifier disabled (llm off); pass category or category_mode=ignore', False)
     from . import classify as C
@@ -238,7 +268,8 @@ def search(body):
     try:
         m, terms, short = fts_query(body['query'])
         w, p = where(f, body.get('as_of'))
-        if cat and mode == 'filter': w.append('e.category = ?'); p.append(cat['code'])
+        if cat and mode == 'filter':                            # not yet classified (summaries made on use): kept
+            w.append('(e.category = ? OR e.category IS NULL)'); p.append(cat['code'])
         cond = (' AND ' + ' AND '.join(w)) if w else ''
         cols = 'e.episode_id, e.request, e.final_reply, e.summary, e.files, e.tools, e.category'
         rows = {}
@@ -277,6 +308,7 @@ def search(body):
         in_dense = set(dense_ids)
         ranked = sorted(rows, key=lambda r: (-score(r), r[0]))
         page = ranked[offset:offset + limit]
+        if 'L1' in detail: warnings += fill_summaries(con, [r[0] for r in page], wait=False)
         results = []
         for i, r in enumerate(page):
             ep = S.episode(con, r[0], detail, 0, l3_limit, dcon)
@@ -383,6 +415,7 @@ def document_pack(body):
         if not ids: raise ApiError(404, 'NOT_FOUND', 'no episode matches this feature (try episode_ids, scope or files)')
     con, dcon = cons()
     try:
+        fill_summaries(con, ids, wait=True)
         eps = [S.episode(con, i, ('L1', 'L2')) for i in ids]
         if None in eps: raise ApiError(404, 'NOT_FOUND', f'episode {ids[eps.index(None)]} not found')
         spent0 = SPENT[0]
@@ -432,6 +465,7 @@ def get_episode(eid, q):
     locate(eid.rsplit('#', 1)[0])
     con, dcon = cons()
     try:
+        if 'L1' in detail: fill_summaries(con, [eid], wait=True)
         e = S.episode(con, eid, detail, off, lim, dcon)
         if e is None: raise ApiError(404, 'NOT_FOUND', f'episode {eid} not found')
         return 200, e

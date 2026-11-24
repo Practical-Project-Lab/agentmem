@@ -257,7 +257,7 @@ components:
             retriever: { type: string, example: 'bm25' }
         warnings:
           type: array
-          description: Non-fatal problems, e.g. CLASSIFIER_FAILED in boost mode (the search ran without a category)
+          description: Non-fatal problems, e.g. CLASSIFIER_FAILED in boost mode (the search ran without a category), SUMMARY_PENDING (L1 summaries of these results are being made; [episodes] summaries = "lazy"), BUDGET_EXCEEDED / SUMMARY_FAILED (they were not made)
           items:
             type: object
             required: [code, message]
