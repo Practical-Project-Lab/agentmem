@@ -47,12 +47,13 @@ def read(path, masked=True):
         sid = meta.get('id') or os.path.splitext(os.path.basename(path))[0][-36:]
         for d in lines:
             if d.get('type') in ('session_meta', 'turn_context') and P(d).get('cwd'): cwd[P(d)['cwd']] += 1
-        if EP.codex_subagent(lines): return {'session_id': sid, 'format': fmt, 'cwd': None, 'title': None, 'messages': []}
+        if EP.codex_subagent(lines): return {'session_id': sid, 'format': fmt, 'cwd': None, 'title': None, 'messages': [], 'path': path}
         for r in EP.codex_stream(lines)[0]:       # same normalisation as the episodes: per-record generation, rollbacks
             if r['kind'] not in ('user', 'assistant'): continue
             t = _clean(r['text'], masked)
             if t: msgs.append((r['kind'], r['ts'], t))
-        return {'session_id': sid, 'format': fmt, 'cwd': cwd.most_common(1)[0][0] if cwd else None, 'title': None, 'messages': msgs}
+        return {'session_id': sid, 'format': fmt, 'cwd': cwd.most_common(1)[0][0] if cwd else None, 'title': None, 'messages': msgs,
+                'path': path}
     if fmt in ('omp', 'pi', 'entire'):
         sid = os.path.splitext(os.path.basename(path))[0].split('_', 1)[-1]
         for d in lines:

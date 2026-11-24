@@ -62,17 +62,22 @@ class SourceProject(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         try:
             write(os.path.join(tmp, 'entire', f'{SID}.jsonl'), LINES)
+            codex = [{'timestamp': '2026-03-02T09:00:00Z', 'type': 'session_meta', 'payload': {'id': 'c0dec0de-0000-7000-8000-000000000001', 'cwd': '/w/redact'}},
+                     {'timestamp': '2026-03-02T09:00:01Z', 'type': 'event_msg', 'payload': {'type': 'user_message', 'message': 'redact 규칙 정리해줘'}},
+                     {'timestamp': '2026-03-02T09:00:05Z', 'type': 'event_msg', 'payload': {'type': 'agent_message', 'message': '정리했습니다.'}}]
+            write(os.path.join(tmp, 'codex', 'rollout-c0dec0de-0000-7000-8000-000000000001.jsonl'), codex)   # cwd says "redact"
             p = os.path.join(tmp, 'agentmem.toml')
             open(p, 'w').write('[data]\ndir = "data"\n[[sources]]\npath = "entire"\nproject = "entireio/cli"\n'
+                               '[[sources]]\npath = "codex"\nproject = "entireio/cli"\n'
                                '[episodes]\nsummaries = false\n[dense]\nenabled = false\n')
             cfg = C.load(p); L.configure(data_dir=cfg.root())
-            self.assertEqual(P.plan(cfg)['projects']['entireio/cli']['transcripts'], 1)
+            self.assertEqual({k: v['transcripts'] for k, v in P.plan(cfg)['projects'].items()}, {'entireio/cli': 2})
             P.update(cfg, ['ingest', 'episodes'], log=lambda *a: None)
             self.assertEqual(sorted(cfg.stores()), ['entireio/cli'])
             d = sqlite3.connect(cfg.for_project('entireio/cli').p('decisions.db'))
-            self.assertEqual(d.execute('SELECT project, n_messages FROM sessions').fetchone(), ('entireio/cli', 5))
+            self.assertEqual(d.execute('SELECT group_concat(DISTINCT project), sum(n_messages) FROM sessions').fetchone(), ('entireio/cli', 7))
             e = sqlite3.connect(cfg.for_project('entireio/cli').p('episodes.db'))
-            self.assertEqual(e.execute('SELECT count(*), group_concat(DISTINCT agent) FROM episodes').fetchone(), (2, 'codex'))
+            self.assertEqual(e.execute('SELECT count(*), group_concat(DISTINCT agent) FROM episodes').fetchone(), (3, 'codex'))
         finally: shutil.rmtree(tmp)
 
     def test_bad_project_value(self):
