@@ -6,6 +6,8 @@
                                          llm_calls.jsonl, api_ledger.jsonl, query_log.jsonl
                    | "single"            everything in <dir> (stores built before per-project folders)
 [[sources]] path, glob = "**/*.jsonl"   transcript folders (Claude Code ~/.claude/projects/<dir>, omp ~/.omp/agent/sessions, ...)
+            project = "<name>"           (optional) every transcript here belongs to this project, whatever its cwd
+                                         (needed for transcripts that do not record one: Entire compact transcripts)
 [[projects]] name, description, match   scope rules: a session belongs to the first project whose `match` entry is a prefix
                                          of the session's working directory (or a substring of it, if it has no leading "/")
 [scope]     fallback = "cwd" | "llm" | "unknown"
@@ -156,6 +158,7 @@ def load(path='agentmem.toml'):
     for s in c['sources']:
         if 'path' not in s: raise ValueError('[[sources]] needs path')
         s['path'] = os.path.abspath(os.path.expanduser(rel(s['path']))); s.setdefault('glob', '**/*.jsonl')
+        if 'project' in s and (not isinstance(s['project'], str) or not s['project'].strip()): raise ValueError('[[sources]] project must be a project name')
     names = set()
     for pr in c['projects']:
         if not pr.get('name'): raise ValueError('[[projects]] needs name')

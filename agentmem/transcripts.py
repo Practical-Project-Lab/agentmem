@@ -40,6 +40,7 @@ def read(path, masked=True):
         except Exception: continue
     fmt = EP.detect_format(path); cwd = collections.Counter(); msgs = []; title = None
     if fmt == 'pi': lines = EP.active_branch(lines)
+    if fmt == 'entire': lines = EP.entire_to_omp(lines, os.path.splitext(os.path.basename(path))[0])
     if fmt == 'codex':
         P = lambda d: d.get('payload') if isinstance(d.get('payload'), dict) else {}
         meta = next((P(d) for d in lines if d.get('type') == 'session_meta'), {})
@@ -52,7 +53,7 @@ def read(path, masked=True):
             t = _clean(r['text'], masked)
             if t: msgs.append((r['kind'], r['ts'], t))
         return {'session_id': sid, 'format': fmt, 'cwd': cwd.most_common(1)[0][0] if cwd else None, 'title': None, 'messages': msgs}
-    if fmt in ('omp', 'pi'):
+    if fmt in ('omp', 'pi', 'entire'):
         sid = os.path.splitext(os.path.basename(path))[0].split('_', 1)[-1]
         for d in lines:
             if d.get('cwd'): cwd[d['cwd']] += 1
@@ -75,7 +76,17 @@ def read(path, masked=True):
             if d['type'] == 'user' and t.startswith(EP.SYNTHETIC_PREFIXES): continue
             t = _clean(t, masked)
             if t: msgs.append((d['type'], d.get('timestamp'), t))
-    return {'session_id': sid, 'format': fmt, 'cwd': cwd.most_common(1)[0][0] if cwd else None, 'title': title, 'messages': msgs}
+    return {'session_id': sid, 'format': fmt, 'cwd': cwd.most_common(1)[0][0] if cwd else None, 'title': title, 'messages': msgs,
+            'path': path}
+
+def source_project(cfg, path):
+    """[[sources]] project = "...": every transcript under that source belongs to it (transcripts without a working
+    directory, e.g. Entire compact transcripts, or a folder that holds one project's sessions only)"""
+    if not path: return None
+    p = os.path.abspath(path)
+    for s in cfg['sources']:
+        if s.get('project') and (p == s['path'] or p.startswith(s['path'].rstrip('/') + '/')): return s['project']
+    return None
 
 def match_project(cfg, cwd):
     """first [[projects]] entry whose match is a prefix of cwd (absolute) or a substring of it (anything else)"""

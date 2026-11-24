@@ -80,7 +80,8 @@ def is_real_prompt(d):
     return t
 
 def detect_format(raw_path):
-    """claude-code | omp | pi | codex. pi: under ~/.pi/agent/, or a model_change with modelId, or a versioned session header
+    """claude-code | omp | pi | codex | entire. entire: the agent-neutral compact transcript Entire CLI stores per checkpoint
+    (lines {"v": 1, "agent", "type": user|assistant, "ts", "content": [...]}). pi: under ~/.pi/agent/, or a model_change with modelId, or a versioned session header
     whose entries carry parentId (omp entries do not). codex: {timestamp, type, payload} lines (session_meta, response_item, ...)."""
     pi_path = '/.pi/agent/' in raw_path.replace(os.sep, '/')
     sessionish = versioned = parent = False
@@ -90,6 +91,7 @@ def detect_format(raw_path):
             try: d = json.loads(line)
             except Exception: continue
             if not isinstance(d, dict): continue
+            if 'v' in d and 'agent' in d and d.get('type') in ('user', 'assistant') and isinstance(d.get('content'), list): return 'entire'
             if 'payload' in d and d.get('type') in ('session_meta', 'turn_context', 'response_item', 'event_msg', 'compacted'): return 'codex'
             if d.get('type') == 'model_change' and 'modelId' in d: return 'pi'
             if d.get('type') == 'session' and 'version' in d: versioned = True
@@ -203,6 +205,64 @@ def pi_to_omp(lines):
             mm = '/'.join(x for x in (m.get('provider'), m['model']) if x)
             if mm != model: model = mm; out.append({'type': 'model_change', 'timestamp': d.get('timestamp'), 'model': mm})
         out.append(d)
+    return out
+
+# ---------------------------------------------------------------- Entire CLI compact transcripts
+# Entire (github.com/entireio/cli) keeps, per checkpoint, a compact transcript in one shape for every agent it records
+# (Claude Code, Codex, OpenCode, Gemini CLI, Cursor, pi, ...): {"v": 1, "agent", "type": "user"|"assistant", "ts",
+# "content": [...]}. user content: [{"text"}] (or an image); assistant content: {"type": "text", "text"} or
+# {"type": "tool_use", "id", "name", "input", "result": {"output", "status"} | null}. No working directory, no model.
+# It is turned into the omp shape so build_omp and transcripts.read handle it; tool names differ by agent and are
+# mapped to the omp ones (edit / write / bash) here.
+ENTIRE_SHELL = {'bash', 'shell', 'exec_command', 'run_shell_command', 'local_shell_call'}
+ENTIRE_EDIT = {'edit', 'multiedit', 'replace', 'edit_file', 'str_replace', 'str_replace_editor'}
+ENTIRE_WRITE = {'write', 'write_file', 'create_file'}
+
+def entire_agent(lines):
+    """'Claude Code' -> 'claude-code' (the agent Entire recorded; 'entire' when it does not say)"""
+    a = next((d.get('agent') for d in lines if isinstance(d, dict) and d.get('agent')), None)
+    return re.sub(r'[^a-z0-9]+', '-', a.lower()).strip('-') if a else 'entire'
+
+def _entire_result(r):
+    if r is None: return '', False
+    if isinstance(r, str): return r, False
+    if not isinstance(r, dict): return json.dumps(r, ensure_ascii=False), False
+    out = r.get('output') if r.get('output') is not None else r.get('content') or ''
+    st = str(r.get('status') or '').lower()
+    return (out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)), bool(r.get('is_error')) or st in ('error', 'failed', 'failure')
+
+def entire_to_omp(lines, sid):
+    out = [{'type': 'session', 'id': sid, 'timestamp': next((d.get('ts') for d in lines if d.get('ts')), None)}]
+    for i, d in enumerate(lines):
+        if not isinstance(d, dict): continue
+        ts, c = d.get('ts'), d.get('content') or []
+        if d.get('type') == 'user':
+            t = '\n'.join(x.get('text') or '' for x in c if isinstance(x, dict) and x.get('text')).strip()
+            if t: out.append({'type': 'message', 'id': f'e{i}', 'timestamp': ts, 'message': {'role': 'user', 'content': [{'type': 'text', 'text': t}]}})
+            continue
+        if d.get('type') != 'assistant': continue
+        blocks, results = [], []
+        for j, x in enumerate(c):
+            if not isinstance(x, dict): continue
+            if x.get('type') == 'text' and (x.get('text') or '').strip(): blocks.append({'type': 'text', 'text': x['text']}); continue
+            if x.get('type') != 'tool_use': continue
+            name, inp = str(x.get('name') or '?'), x.get('input') if isinstance(x.get('input'), dict) else {'input': x.get('input')}
+            res, err = _entire_result(x.get('result')); low = name.lower(); tid = x.get('id') or f'e{i}.{j}'
+            calls = []
+            if low in ENTIRE_SHELL: calls = [('bash', dict(inp, command=inp.get('command') or inp.get('cmd') or ''))]
+            elif low in ENTIRE_EDIT: calls = [('edit', dict(inp, path=inp.get('path') or inp.get('file_path') or inp.get('filePath')))]
+            elif low in ENTIRE_WRITE: calls = [('write', dict(inp, path=inp.get('path') or inp.get('file_path') or inp.get('filePath')))]
+            elif low == 'apply_patch':                        # Codex / OpenCode: one call, several files
+                patch = inp.get('input') or inp.get('patchText') or inp.get('patch') or ''
+                calls = [('edit', {'path': fp, 'op': op, 'patch': body}) for fp, op, body in _patch_files(patch)] or [(name, inp)]
+            else: calls = [(name, inp)]
+            for k, (nm, args) in enumerate(calls):
+                cid = f'{tid}#{k}' if len(calls) > 1 else tid
+                blocks.append({'type': 'toolCall', 'id': cid, 'name': nm, 'arguments': args})
+                results.append({'type': 'message', 'id': f'{cid}.r', 'timestamp': ts,
+                                'message': {'role': 'toolResult', 'toolCallId': cid, 'toolName': nm, 'isError': err, 'content': [{'type': 'text', 'text': res}]}})
+        if blocks: out.append({'type': 'message', 'id': d.get('id') or f'e{i}', 'timestamp': ts, 'message': {'role': 'assistant', 'content': blocks}})
+        out += results
     return out
 
 def build_omp(lines, sid):
@@ -526,6 +586,9 @@ def build(raw_path, repo=None, with_session=False, masked=True):
     elif agent in ('omp', 'pi'):
         sid = os.path.splitext(os.path.basename(raw_path))[0].split('_', 1)[-1]
         eps, meta = build_omp(pi_to_omp(lines) if agent == 'pi' else lines, sid); sid = meta.pop('session_id')
+    elif agent == 'entire':                           # file name = the session id (Entire metadata.json session_id)
+        sid = os.path.splitext(os.path.basename(raw_path))[0]
+        eps, meta = build_omp(entire_to_omp(lines, sid), sid); sid = meta.pop('session_id'); agent = entire_agent(lines)
     else:
         eps, meta = build_claude_code(lines, sid)
     out = [to_episode(e, agent, repo, raw_path, masked) for e in eps]

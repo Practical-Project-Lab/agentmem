@@ -38,7 +38,7 @@ def route(cfg, files, llm_ok=True, log=print):
         if name is None:
             t = T.read(f)
             if not t['messages']: continue
-            if not llm_ok and not T.match_project(cfg, t['cwd']) and cfg['scope']['fallback'] == 'llm': name = '(llm)'
+            if not llm_ok and not T.source_project(cfg, f) and not T.match_project(cfg, t['cwd']) and cfg['scope']['fallback'] == 'llm': name = '(llm)'
             else:
                 name, _ = DS.scope_for(cfg, t); routes[f] = name; changed = True
         groups.setdefault(name, []).append(f)

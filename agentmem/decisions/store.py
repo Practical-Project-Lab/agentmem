@@ -110,7 +110,9 @@ def vote_scope(cfg, msgs):
     return r.get('scope') if r.get('scope') in names else 'unknown'
 
 def scope_for(cfg, t):
-    """project of a session: [[projects]] match on the working directory, else scope.fallback"""
+    """project of a session: its source's project, else [[projects]] match on the working directory, else scope.fallback"""
+    s = T.source_project(cfg, t.get('path'))
+    if s: return s, 'source'
     s = T.match_project(cfg, t['cwd'])
     if s: return s, 'match'
     if cfg['scope']['fallback'] == 'llm' and t['messages']: return vote_scope(cfg, t['messages']), 'llm'
