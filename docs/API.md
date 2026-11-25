@@ -87,6 +87,17 @@ POST /v1/answer
 
 L1 요약과 카테고리를 빼면 모두 **원본 transcript에서 기계적으로 뽑아요.** LLM이 만든 필드에는 `source: "llm"`을 붙여요.
 
+**L1 요약을 만드는 시점** (`[episodes] summaries`):
+- `"lazy"`(기본): `agentmem update`는 요약을 만들지 않아요. 에피소드를 처음 쓸 때 만들어 저장하고, 다음부터는 저장된 것을 써요.
+  - `GET /v1/episodes/{id}`(L1 포함)와 문서 팩: 만들 때까지 기다려요. LLM 한 번, 보통 10~30초예요.
+  - `/v1/search`: 결과를 요약 없이 바로 돌려주고, 그 페이지에서 요약이 없는 에피소드를 한 번에 묶어 뒤에서 만들어요. 이때 `warnings`에 `SUMMARY_PENDING`이 붙고, 다음 검색부터 요약이 보여요.
+  - 대화가 이어져 transcript가 다시 들어와도, 요청과 마지막 응답이 같은 에피소드는 요약을 유지해요. 요약을 만드는 동안 update가 에피소드를 바꿨다면 그 요약은 버려요.
+  - `--no-llm` 서버에서는 만들지 않아요. 예산을 넘으면 `BUDGET_EXCEEDED`, 그 밖의 실패는 `SUMMARY_FAILED` 경고로 알리고 요약 없이 응답해요.
+- `true`: update 때 모든 에피소드를 요약해요. 예전 동작이고, 9개 세션 기준 LLM 호출의 약 80%가 이 단계였어요.
+- `false`: 만들지 않아요.
+
+아직 분류되지 않은 에피소드(카테고리 없음)는 `category_mode: "filter"`로 걸러도 결과에 남아요. 요약을 처음 쓸 때 만들면 대부분의 에피소드가 아직 분류 전이기 때문이에요. dense 임베딩(요청 + 요약)은 다음 index 단계에서 새 요약을 반영해요.
+
 ## 5. 상세 수준과 크기
 - L1만 받으면 에피소드 하나에 수 KB예요. L2와 L3까지 받으면 수십 KB가 될 수 있어요(예시의 1번 에피소드는 도구 호출 39개).
 - `detail` 기본값은 `["L1"]`이에요. 에이전트는 L1으로 먼저 훑고, 필요한 에피소드만 `GET /v1/episodes/{id}`로 L2/L3를 가져와요.
@@ -117,7 +128,7 @@ python tests/contract_test.py --url http://localhost:8765 [--llm]   # 응답을 
 ```
 
 - **검색기:** FTS5 trigram BM25(열 가중치 request 1, final_reply 0.5, summary 1.5, files 2, tools 0.5)에 두 글자 단어 매칭을 더해요. trigram 색인은 세 글자 미만 단어를 못 찾는데, 한국어 단어 대부분이 두 글자라(충돌, 판정) 같은 열에서 `instr`로 따로 찾고 같은 가중치로 점수를 더해요. 카테고리 `boost`는 일치하면 ×1.5, 후보 카테고리면 ×1.2예요.
-- **Dense (v1.2):** `pip install "agentmem[dense]"`로 torch와 sentence-transformers를 설치하면 `agentmem/dense.py`가 에피소드(요청 앞 1,500자 + L1 요약)와 결정(`결정 | 인용`)을 bge-m3로 임베딩해요. `/v1/search`는 같은 필터 안에서 dense 상위 50개를 BM25 순위와 RRF(k=60)로 합쳐요. dense로 찾은 결과는 `matched_on`에 `dense`가 붙어요. `retriever: "bm25"`로 끌 수 있어요. 임베딩은 데이터 폴더의 `dense.pt`에 캐시하고 `agentmem update`의 index 단계와 서버 시작 때 새로 들어오거나 바뀐 행만 다시 계산해요(처음 한 번: Apple M 계열 mps에서 결정 4,196개 90초, 에피소드 5,417개 5분 남짓).
+- **Dense (v1.2):** `pip install "agentmem[dense]"`로 torch와 sentence-transformers를 설치하면 `agentmem/dense.py`가 에피소드(요청 앞 1,500자 + L1 요약)와 결정(`결정 | 인용`)을 bge-m3로 임베딩해요. `/v1/search`는 같은 필터 안에서 dense 상위 50개를 BM25 순위와 RRF(k=60)로 합쳐요. dense로 찾은 결과는 `matched_on`에 `dense`가 붙어요. `retriever: "bm25"`로 끌 수 있어요. 임베딩은 데이터 폴더의 `dense.pt`에 캐시하고 `agentmem update`의 index 단계, 서버 시작 때, 그리고 서버가 떠 있는 동안 저장소가 바뀐 것을 알아챘을 때 새로 들어오거나 바뀐 행만 다시 계산해요(처음 한 번: Apple M 계열 mps에서 결정 4,196개 90초, 에피소드 5,417개 5분 남짓).
 - **에피소드 검색 비교(SWE-chat 405개 세션, 한국어 질문, 정답 = 그 결정이 나온 에피소드, 상위 1/5/10개 안에 정답이 든 비율):**
 
   | | 에이전트 질문 111개 | test410 앞 196개 |

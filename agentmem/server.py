@@ -9,6 +9,8 @@ One server serves every project store (layout per_project: <data>/<project>/). A
 (search: filters.repo_id too; episodes / sessions by id: the store that holds the session). With one store the scope is
 only a filter, as before; with several, a request without scope gets 400 listing the projects.
 CFG['db' | 'ddb' | 'ep_idx' | 'dec_idx'] resolve to the store picked for the current request (thread-local).
+A running server notices what `agentmem update` did: new project stores, removed ones, and changed stores (dense indexes
+re-synced) are picked up by the next request (refresh(), at most every REFRESH_S seconds; at once for an unknown scope).
 """
 import json, os, re, sqlite3, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,31 +31,88 @@ class _Cfg(dict):
 
 CFG = _Cfg({'cfg': None, 'llm': True, 'log': None})
 
+REFRESH_S = 2.0                  # how often a request may look for new / changed stores on disk
+_refresh = {'at': 0.0, 'dense': None, 'dense_on': False}
+_lock = threading.Lock()
+
+def _sig(pc):
+    """changes whenever `agentmem update` wrote to the store (WAL writes touch the -wal file, not the db)"""
+    fs = [pc.p(x) for x in ('episodes.db', 'episodes.db-wal', 'decisions.db', 'decisions.db-wal', 'dense.pt')]
+    return tuple(os.stat(f).st_mtime_ns if os.path.exists(f) else 0 for f in fs)
+
+def _open(pc, D):
+    ddb = pc.p('decisions.db')
+    st = {'db': pc.p('episodes.db'), 'ddb': ddb if os.path.exists(ddb) else None, 'ep_idx': None, 'dec_idx': None, 'sig': None, 'path': pc.p()}
+    S.connect(st['db']).close()                                  # connect() also re-masks a store masked with older rules
+    if st['ddb']:
+        from .decisions import store as DS
+        DS.connect(st['ddb']).close()
+    if D is not None:
+        con = sqlite3.connect(st['db']); dcon = sqlite3.connect(st['ddb']) if st['ddb'] else None
+        st['ep_idx'] = D.Index(pc.p('dense.pt'), 'episodes').sync(D.episode_rows(con))
+        if dcon: st['dec_idx'] = D.Index(pc.p('dense.pt'), 'decisions').sync(D.decision_rows(dcon))
+        con.close(); dcon and dcon.close()
+    st['sig'] = _sig(pc)
+    return st
+
+def refresh(force=False):
+    """pick up stores an update created after the server started, drop removed ones, and reopen a store (its dense
+    indexes) when the update changed it. Runs at most every REFRESH_S seconds, from the request that picks a store."""
+    cfg = CFG['cfg']
+    if cfg is None or (not force and time.time() - _refresh['at'] < REFRESH_S): return
+    with _lock:
+        if not force and time.time() - _refresh['at'] < REFRESH_S: return
+        _refresh['at'] = time.time()
+        try: now = cfg.stores()
+        except OSError: return
+        old = STORES; new = {}
+        for name, pc in now.items():
+            st = old.get(name)
+            new[name] = st if st is not None and st['sig'] == _sig(pc) and st['path'] == pc.p() else _open(pc, _refresh['dense'])
+        _set_stores(new)                                         # a new dict: requests iterating the old one are not disturbed
+        if set(new) != set(old): _where.clear()
+
+def _set_stores(new):
+    global STORES
+    STORES = new
+
+def _pin(stores, name):
+    """the request keeps this store (its dict) to the end, whatever a refresh does meanwhile"""
+    _cur.name = name; _cur.store = stores[name]; return name
+
 def select(name=None):
     """pick the store for this request"""
-    if name and name in STORES: _cur.name = name; return name
-    if len(STORES) == 1: _cur.name = next(iter(STORES)); return _cur.name      # one store: scope stays a filter
-    if not STORES: raise ApiError(503, 'INDEX_UNAVAILABLE', 'no project store yet: run agentmem update')
-    if name: raise bad(f'unknown scope {name!r}; projects: {sorted(STORES)}')
-    raise bad(f'scope is required when the server holds several projects: one of {sorted(STORES)}')
+    refresh()
+    if name and name not in STORES: refresh(force=True)          # created by an update a moment ago
+    stores = STORES                                              # one snapshot for this request
+    if name and name in stores: return _pin(stores, name)
+    if len(stores) == 1: return _pin(stores, next(iter(stores)))  # one store: scope stays a filter
+    if not stores: raise ApiError(503, 'INDEX_UNAVAILABLE', 'no project store yet: run agentmem update')
+    if name: raise bad(f'unknown scope {name!r}; projects: {sorted(stores)}')
+    raise bad(f'scope is required when the server holds several projects: one of {sorted(stores)}')
 
 def current():
-    name = getattr(_cur, 'name', None)
-    if name not in STORES: select(None); name = _cur.name
-    return STORES[name]
+    st = getattr(_cur, 'store', None)
+    if st is None: select(None); st = _cur.store
+    return st
 
 _where = {}
 def locate(session_id):
     """pick the store that holds this session (episode / session lookups by id)"""
+    refresh()
     if len(STORES) <= 1 or not session_id: return select(None)
-    if session_id not in _where:
-        for name, st in STORES.items():
+    def find(stores):
+        name = _where.get(session_id)
+        if name in stores: return name
+        for name, st in stores.items():
             con = sqlite3.connect(st['db'])
             try: hit = con.execute('SELECT 1 FROM sessions WHERE session_id=?', (session_id,)).fetchone()
             finally: con.close()
-            if hit: _where[session_id] = name; break
-    if session_id not in _where: raise ApiError(404, 'NOT_FOUND', f'session {session_id} not found in any project')
-    return select(_where[session_id])
+            if hit: _where[session_id] = name; return name
+    stores = STORES; name = find(stores)
+    if name is None: refresh(force=True); stores = STORES; name = find(stores)
+    if name is None: raise ApiError(404, 'NOT_FOUND', f'session {session_id} not found in any project')
+    return _pin(stores, name)
 DENSE_K = 50                     # dense candidates per search, fused with the BM25 list by RRF
 _log_lock = threading.Lock()
 
@@ -134,6 +193,36 @@ def int_of(v, name, lo, hi=None, default=None):
     return v
 
 # ---------------------------------------------------------------- handlers
+# ---------------------------------------------------------------- [episodes] summaries = "lazy"
+_summ = {'busy': set(), 'lock': threading.Lock()}
+
+def lazy_summaries():
+    cfg = CFG['cfg']
+    return bool(CFG['llm']) and cfg is not None and cfg['episodes']['summaries'] == 'lazy'
+
+def fill_summaries(con, eids, wait):
+    """make the L1 summaries these episodes lack. wait=False: in a background thread (search answers first; the next
+    search shows them). -> warnings. An episode another request is summarizing is skipped (wait=False) or left."""
+    if not lazy_summaries(): return []
+    todo = S.unsummarized(con, eids)
+    with _summ['lock']:
+        todo = [i for i in todo if (CFG['db'], i) not in _summ['busy']]; _summ['busy'].update((CFG['db'], i) for i in todo)
+    if not todo: return []
+    db = CFG['db']
+    def run():
+        from .llm import BudgetExceeded
+        c = sqlite3.connect(db, timeout=30)
+        try: return S.summarize(c, todo), None
+        except BudgetExceeded as e: return 0, {'code': 'BUDGET_EXCEEDED', 'message': f'episode summaries not made: {e}'}
+        except Exception as e: return 0, {'code': 'SUMMARY_FAILED', 'message': f'episode summaries not made: {e}'}
+        finally:
+            c.close()
+            with _summ['lock']: _summ['busy'].difference_update((db, i) for i in todo)
+    if wait:
+        _, w = run(); return [w] if w else []
+    threading.Thread(target=run, daemon=True).start()
+    return [{'code': 'SUMMARY_PENDING', 'message': f'{len(todo)} episode summaries are being made; they show up on the next request'}]
+
 def classify(text):
     if not CFG['llm']: raise ApiError(503, 'CLASSIFIER_FAILED', 'classifier disabled (llm off); pass category or category_mode=ignore', False)
     from . import classify as C
@@ -179,7 +268,8 @@ def search(body):
     try:
         m, terms, short = fts_query(body['query'])
         w, p = where(f, body.get('as_of'))
-        if cat and mode == 'filter': w.append('e.category = ?'); p.append(cat['code'])
+        if cat and mode == 'filter':                            # not yet classified (summaries made on use): kept
+            w.append('(e.category = ? OR e.category IS NULL)'); p.append(cat['code'])
         cond = (' AND ' + ' AND '.join(w)) if w else ''
         cols = 'e.episode_id, e.request, e.final_reply, e.summary, e.files, e.tools, e.category'
         rows = {}
@@ -218,6 +308,7 @@ def search(body):
         in_dense = set(dense_ids)
         ranked = sorted(rows, key=lambda r: (-score(r), r[0]))
         page = ranked[offset:offset + limit]
+        if 'L1' in detail: warnings += fill_summaries(con, [r[0] for r in page], wait=False)
         results = []
         for i, r in enumerate(page):
             ep = S.episode(con, r[0], detail, 0, l3_limit, dcon)
@@ -324,6 +415,7 @@ def document_pack(body):
         if not ids: raise ApiError(404, 'NOT_FOUND', 'no episode matches this feature (try episode_ids, scope or files)')
     con, dcon = cons()
     try:
+        fill_summaries(con, ids, wait=True)
         eps = [S.episode(con, i, ('L1', 'L2')) for i in ids]
         if None in eps: raise ApiError(404, 'NOT_FOUND', f'episode {ids[eps.index(None)]} not found')
         spent0 = SPENT[0]
@@ -373,6 +465,7 @@ def get_episode(eid, q):
     locate(eid.rsplit('#', 1)[0])
     con, dcon = cons()
     try:
+        if 'L1' in detail: fill_summaries(con, [eid], wait=True)
         e = S.episode(con, eid, detail, off, lim, dcon)
         if e is None: raise ApiError(404, 'NOT_FOUND', f'episode {eid} not found')
         return 200, e
@@ -444,19 +537,13 @@ def setup(cfg, llm_on=True, dense_on=True, log=True):
     if cfg.legacy_single():
         raise SystemExit(f'{cfg.root()} holds a single-folder store: run `agentmem split`, or set [data] layout = "single"')
     dict.update(CFG, cfg=cfg, llm=llm_on, log=cfg.root('query_log.jsonl') if (log and cfg['server']['log']) else None)
-    STORES.clear(); _where.clear(); _cur.name = None
+    _set_stores({}); _where.clear(); _cur.name = None; _cur.store = None
     from .config import setup_dense
     D = setup_dense(cfg) if dense_on else None
     if D is None: print('dense retrieval off (BM25 only)', flush=True)
-    for name, pc in cfg.stores().items():
-        ddb = pc.p('decisions.db')
-        st = STORES[name] = {'db': pc.p('episodes.db'), 'ddb': ddb if os.path.exists(ddb) else None, 'ep_idx': None, 'dec_idx': None}
-        S.connect(st['db']).close()
-        if D is not None:
-            con = sqlite3.connect(st['db']); dcon = sqlite3.connect(st['ddb']) if st['ddb'] else None
-            st['ep_idx'] = D.Index(pc.p('dense.pt'), 'episodes').sync(D.episode_rows(con))
-            if dcon: st['dec_idx'] = D.Index(pc.p('dense.pt'), 'decisions').sync(D.decision_rows(dcon))
-            con.close(); dcon and dcon.close()
+    _refresh.update(dense=D, at=0.0)
+    _set_stores({name: _open(pc, D) for name, pc in cfg.stores().items()})
+    _refresh['at'] = time.time()
 
 def serve(cfg, host=None, port=None, llm_on=True, dense_on=True, log=True):
     host = host or cfg['server']['host']; port = port or cfg['server']['port']

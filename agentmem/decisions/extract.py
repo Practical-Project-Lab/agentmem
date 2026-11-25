@@ -30,19 +30,26 @@ PROMPT = """너는 대화 기록에서 '결정'만 추출하는 도구다. JSON�
 {transcript}
 """
 
+def session_windows(sid, scope, msgs, wm, window=45_000, per_msg=2_500, ctx=6):
+    """windows of one session: msgs = [(seq, role, ts, content)] in seq order, wm = extracted_upto. update --plan
+    counts the windows an update will extract with this same function."""
+    ws = []
+    new = [m for m in msgs if m[0] > wm]
+    if not new: return ws
+    cur, size, base = [m for m in msgs if wm - ctx < m[0] <= wm], 0, wm
+    for m in new:
+        l = min(len(m[3]), per_msg) + 40
+        if size + l > window and any(x[0] > base for x in cur):
+            ws.append((sid, scope, base, cur)); base = cur[-1][0]; cur, size = [], 0
+        cur.append(m); size += l
+    if cur: ws.append((sid, scope, base, cur))
+    return ws
+
 def build_windows(con, window=45_000, per_msg=2_500, ctx=6):
     ws = []
     for sid, wm, scope in con.execute('SELECT session_id, extracted_upto, project FROM sessions').fetchall():
         msgs = con.execute('SELECT seq, role, ts, content FROM messages WHERE session_id=? ORDER BY seq', (sid,)).fetchall()
-        new = [m for m in msgs if m[0] > wm]
-        if not new: continue
-        cur, size, base = [m for m in msgs if wm - ctx < m[0] <= wm], 0, wm
-        for m in new:
-            l = min(len(m[3]), per_msg) + 40
-            if size + l > window and any(x[0] > base for x in cur):
-                ws.append((sid, scope, base, cur)); base = cur[-1][0]; cur, size = [], 0
-            cur.append(m); size += l
-        if cur: ws.append((sid, scope, base, cur))
+        ws += session_windows(sid, scope, msgs, wm, window, per_msg, ctx)
     return sorted(ws, key=lambda w: next((m[2] for m in w[3] if m[0] > w[2] and m[2]), '9999'))
 
 def _next_id(con):

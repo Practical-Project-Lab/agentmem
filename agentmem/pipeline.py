@@ -38,7 +38,7 @@ def route(cfg, files, llm_ok=True, log=print):
         if name is None:
             t = T.read(f)
             if not t['messages']: continue
-            if not llm_ok and not T.match_project(cfg, t['cwd']) and cfg['scope']['fallback'] == 'llm': name = '(llm)'
+            if not llm_ok and not T.source_project(cfg, f) and not T.match_project(cfg, t['cwd']) and cfg['scope']['fallback'] == 'llm': name = '(llm)'
             else:
                 name, _ = DS.scope_for(cfg, t); routes[f] = name; changed = True
         groups.setdefault(name, []).append(f)
@@ -63,17 +63,30 @@ def plan(cfg):
             'projects': {k: {kk: v[kk] for kk in ('transcripts', 'new_or_changed', 'extract_windows_approx')} for k, v in per.items()}}
 
 def _plan(cfg, files):
+    """the store as ingest will leave it (changed transcripts: stored messages up to where they diverge, then the
+    transcript's; the extraction watermark moved back the same way), then the extract windows counted with the
+    extract stage's own function. Windows an interrupted extract left behind count too."""
+    from .decisions.extract import session_windows
     dpath = cfg.p('decisions.db')
     con = sqlite3.connect(dpath) if os.path.exists(dpath) else None
     have = dict(con.execute('SELECT raw_path, raw_hash FROM sessions')) if con else {}
+    sess = {sid: [wm, None] for sid, wm in con.execute('SELECT session_id, extracted_upto FROM sessions')} if con else {}
+    stored = lambda sid: con.execute('SELECT seq, role, ts, content FROM messages WHERE session_id=? ORDER BY seq', (sid,)).fetchall() if con else []
     import hashlib
     changed = [f for f in files if have.get(f) != hashlib.sha256(open(f, 'rb').read()).hexdigest()]
+    for f in changed:
+        t = T.read(f); sid = t['session_id']; old = stored(sid)
+        if not t['messages'] and sid not in sess: continue                  # ingest skips empty transcripts
+        k = DS.diverge([m[1:] for m in old], t['messages'])                 # same point ingest rewinds / appends from
+        if k < len(old) and con:                                            # a masking change is not a rewind (as in ingest)
+            k = min(len(t['messages']), DS.realign(con, sid, T.read(f, masked=False)['messages'], write=False)[0])
+        wm = sess[sid][0] if sid in sess else -1
+        sess[sid] = [min(wm, k - 1), old[:k] + [(i, r, ts, x) for i, (r, ts, x) in enumerate(t['messages'][k:], start=k)]]
     chars = wins = 0
-    for f in changed:                                 # windows never span sessions
-        t = T.read(f)
-        stored = con.execute('SELECT role, ts, content FROM messages WHERE session_id=? ORDER BY seq', (t['session_id'],)).fetchall() if con else []
-        done = DS.diverge(stored, t['messages'])          # same point ingest re-extracts from (a rewound tail counts)
-        c = sum(min(len(m[2]), 2500) + 40 for m in t['messages'][done:]); chars += c; wins += -(-c // 45_000)
+    for sid, (wm, msgs) in sess.items():                                    # windows never span sessions
+        if msgs is None: msgs = stored(sid)
+        chars += sum(min(len(m[3]), 2500) + 40 for m in msgs if m[0] > wm)
+        wins += len(session_windows(sid, None, msgs, wm))
     return {'transcripts': len(files), 'new_or_changed': len(changed), 'new_text_chars': chars,
             'extract_windows_approx': wins, 'sources': [s['path'] for s in cfg['sources']]}
 
@@ -82,6 +95,7 @@ def update(cfg, stages=None, log=print):
     if not cfg.per_project: return _update(cfg, T.find(cfg), stages, log)
     _check_layout(cfg)
     t0, spent0 = time.time(), SPENT[0]
+    cfg.migrate_folders(log)                      # stores written under the old, colliding folder names
     groups = route(cfg, T.find(cfg), log=log); steps, R = {}, {}
     for name in sorted(groups):
         log(f'=== project {name}: {len(groups[name])} transcripts -> {cfg.for_project(name).p()}')
@@ -160,15 +174,31 @@ def split(cfg, log=print):
     dense.pt is not copied (rebuilt by the next update / serve). No LLM."""
     root = cfg.root(); dsrc, esrc = os.path.join(root, 'decisions.db'), os.path.join(root, 'episodes.db')
     if not os.path.exists(dsrc): raise SystemExit(f'nothing to split: {dsrc} not found')
-    src = sqlite3.connect(dsrc)
-    names = sorted({p for (p,) in src.execute('SELECT DISTINCT project FROM sessions')} | {s_ for (s_,) in src.execute('SELECT DISTINCT scope FROM decisions')})
-    routes = dict(src.execute('SELECT raw_path, project FROM sessions')); src.close()
-    out = {}
+    out, routes = split_store(cfg, dsrc, esrc, log)
+    json.dump(routes, open(cfg.root('routes.json'), 'w'), ensure_ascii=False, indent=0)
+    bk = cfg.root('_single_backup'); os.makedirs(bk, exist_ok=True)
+    for f in ('decisions.db', 'episodes.db', 'dense.pt', 'decisions.db-wal', 'decisions.db-shm', 'episodes.db-wal', 'episodes.db-shm'):
+        if os.path.exists(cfg.root(f)): shutil.move(cfg.root(f), os.path.join(bk, f))
+    return {'projects': out, 'backup': bk}
+
+def split_store(cfg, dsrc, esrc, log=print):
+    """copy one store holding several projects into cfg.for_project(name) for each of them (split, and stores two
+    colliding project names wrote into: config.migrate_folders). -> ({project: counts}, {raw_path: project})"""
+    names, routes, out = set(), {}, {}
+    if os.path.exists(dsrc):
+        src = sqlite3.connect(dsrc)
+        names = {p for (p,) in src.execute('SELECT DISTINCT project FROM sessions')} | {s_ for (s_,) in src.execute('SELECT DISTINCT scope FROM decisions')}
+        routes = dict(src.execute('SELECT raw_path, project FROM sessions')); src.close()
+    if os.path.exists(esrc):                       # episodes carry the project too (sessions.repo_id, per-project layout)
+        src = sqlite3.connect(esrc); names |= {p for (p,) in src.execute('SELECT DISTINCT repo_id FROM sessions') if p}; src.close()
+    names = sorted(names, key=lambda n: n or '')
     for name in names:
         pc = cfg.for_project(name or 'unknown'); dd, ed = pc.p('decisions.db'), pc.p('episodes.db'); os.makedirs(pc.p(), exist_ok=True)
         for path in (dd, ed):
             if os.path.exists(path): raise SystemExit(f'{path} already exists; not overwritten')
-        _copy(dsrc, dd); con = sqlite3.connect(dd)
+        if not os.path.exists(dsrc): DS.connect(dd).close()
+        else: _copy(dsrc, dd)
+        con = sqlite3.connect(dd)
         con.executescript("""
           DELETE FROM sessions WHERE coalesce(project,'') <> :p;
           DELETE FROM messages WHERE session_id NOT IN (SELECT session_id FROM sessions);
@@ -191,7 +221,8 @@ def split(cfg, log=print):
         con.close()
         if os.path.exists(esrc):
             _copy(esrc, ed); econ = ES.connect(ed)
-            sids = [s_ for (s_,) in sqlite3.connect(dd).execute('SELECT session_id FROM sessions')]
+            sids = {s_ for (s_,) in sqlite3.connect(dd).execute('SELECT session_id FROM sessions')}
+            sids |= {s_ for (s_,) in econ.execute('SELECT session_id FROM sessions WHERE repo_id=?', (name,))}
             econ.execute('CREATE TEMP TABLE keep (session_id TEXT PRIMARY KEY)'); econ.executemany('INSERT INTO keep VALUES (?)', [(x,) for x in sids])
             econ.executescript("""
               DELETE FROM episodes WHERE session_id NOT IN (SELECT session_id FROM keep);
@@ -202,11 +233,7 @@ def split(cfg, log=print):
               DELETE FROM ingest_state WHERE session_id NOT IN (SELECT session_id FROM keep);""")
             econ.commit(); econ.execute('VACUUM'); out[name]['episodes'] = econ.execute('SELECT count(*) FROM episodes').fetchone()[0]; econ.close()
         log(f'{name}: {out[name]} -> {pc.p()}')
-    json.dump(routes, open(cfg.root('routes.json'), 'w'), ensure_ascii=False, indent=0)
-    bk = cfg.root('_single_backup'); os.makedirs(bk, exist_ok=True)
-    for f in ('decisions.db', 'episodes.db', 'dense.pt', 'decisions.db-wal', 'decisions.db-shm', 'episodes.db-wal', 'episodes.db-shm'):
-        if os.path.exists(cfg.root(f)): shutil.move(cfg.root(f), os.path.join(bk, f))
-    return {'projects': out, 'backup': bk}
+    return out, routes
 
 def _copy(a, b):
     s, d = sqlite3.connect(a), sqlite3.connect(b)

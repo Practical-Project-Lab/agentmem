@@ -70,7 +70,8 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(ES.ingest(self.econ, self.files, None, log=lambda *a: None)['transcripts_changed'], 0)
 
     def test_4_masking(self):
-        self.assertEqual(T.mask('token = abc123 and sk-' + 'x' * 24), 'token = [MASKED] and [MASKED_API_KEY]')
+        self.assertEqual(T.mask('token = abc123 and sk-' + 'x' * 24), 'token = [MASKED]')         # to the end of the line
+        self.assertEqual(T.mask('key sk-' + 'x' * 24), 'key [MASKED_API_KEY]')
 
     def test_5_lifecycle_with_scripted_llm(self):
         con = self.con
